@@ -86,16 +86,21 @@ warnings.filterwarnings('ignore', category=UserWarning, module='openpyxl')
 test = False
 
 summary_file = './data/wdsweb_summ2.txt'
-crossmatch_file = './outputs/13-11-2026-crossmatch/components_crossmatch_bayesian.csv'
-output_file = './outputs/13-11-2026-crossmatch/wds_summary_with_gaia.csv'
+crossmatch_file = './outputs/components_crossmatch_bayesian.csv'
+output_file = './outputs/wds_summary_with_gaia.csv'
 if test:
     crossmatch_file = './example_outputs/components_crossmatch_bayesian.csv'
     output_file = './example_outputs/wds_summary_with_gaia.csv'
 # Configuration Paths
 elbadry_file = './data/all_columns_catalog.fits'
 
-# Gaia DR3 reference epoch (Julian year).
-GAIA_REF_EPOCH = 2016.0
+# Gaia data release of the cross-match; it must match GAIA_RELEASE in
+# crossmatch.py. It sets the reference epoch (Julian years). With DR4, pairs are
+# matched to El-Badry et al. (2021) through the DR3 source_id values added by
+# crossmatch.py (columns *_dr3_source_id, from dr3_neighbourhood).
+GAIA_RELEASE = 'dr3'   # 'dr3' or 'dr4'
+GAIA_REF_EPOCHS = {'dr3': 2016.0, 'dr4': 2017.5}
+GAIA_REF_EPOCH = GAIA_REF_EPOCHS[GAIA_RELEASE]
 # WDS Summary separations are F5.1; 999.9 marks separations >= 1000".
 WDS_SEP_SENTINEL = 999.9
 
@@ -643,6 +648,20 @@ def generate_summary_with_gaia(summary_path, crossmatch_path, output_path, elbad
             + ", ".join(missing_columns)
         )
 
+    # The configured epoch must match the reference epoch of the cross-matched sources.
+    if 'assigned_ref_epoch' in crossmatch_df.columns:
+        epochs = pd.to_numeric(crossmatch_df['assigned_ref_epoch'], errors='coerce').dropna()
+        if len(epochs) and abs(float(epochs.median()) - GAIA_REF_EPOCH) > 1e-6:
+            raise ValueError(
+                f"GAIA_RELEASE = '{GAIA_RELEASE}' (epoch {GAIA_REF_EPOCH}) does not match the "
+                f"crossmatch sources (ref_epoch {float(epochs.median())}). Check both scripts."
+            )
+    # With DR4, the cross-match provides the DR3 source_id of each source.
+    has_dr3_map = 'assigned_dr3_source_id' in crossmatch_df.columns
+    if GAIA_RELEASE != 'dr3' and not has_dr3_map:
+        print("  - Warning: no *_dr3_source_id columns; El-Badry pairs will be matched by "
+              f"{GAIA_RELEASE.upper()} source_id.")
+
     crossmatch_lookup, available_wds_ids, by_upload = build_crossmatch_lookup(crossmatch_df)
     if 'shared_source_reason' not in crossmatch_df.columns:
         print("  - Warning: crossmatch has no shared-source columns; "
@@ -888,9 +907,11 @@ def generate_summary_with_gaia(summary_path, crossmatch_path, output_path, elbad
             elif col2 and not col1:
                 binary_type = 'WD??' if wd2 else 'MS??'
 
-        # Fetch El-Badry Cross-reference
+        # El-Badry et al. (2021) cross-reference (their catalog uses DR3 source_id values).
+        dr3_id_1 = _norm_str(_gaia_val(c1, 'dr3_source_id')) if has_dr3_map else gaia_id_1
+        dr3_id_2 = _norm_str(_gaia_val(c2, 'dr3_source_id')) if has_dr3_map else gaia_id_2
         if pair_resolved:
-            in_elbadry, r_chance_align = get_elbadry_info(gaia_id_1, gaia_id_2, elbadry_pairs)
+            in_elbadry, r_chance_align = get_elbadry_info(dr3_id_1, dr3_id_2, elbadry_pairs)
         else:
             in_elbadry, r_chance_align = False, ''
 
@@ -1027,6 +1048,9 @@ def generate_summary_with_gaia(summary_path, crossmatch_path, output_path, elbad
             'visibility_periods_1': _norm_str(_gaia_val(c1, 'visibility_periods_used')),
             'visibility_periods_2': _norm_str(_gaia_val(c2, 'visibility_periods_used'))
         })
+        if has_dr3_map:
+            result['dr3_id_1'] = dr3_id_1 if has_match_1 else ''
+            result['dr3_id_2'] = dr3_id_2 if has_match_2 else ''
         results.append(result)
     
     print(f"\nSummary:")
@@ -1057,7 +1081,7 @@ def generate_summary_with_gaia(summary_path, crossmatch_path, output_path, elbad
         'wds_id', 'discoverer', 'components', 'spectral_type', 'dm_number', 
         'notes', 'coord_precise', 'completeness_flag', 'binary_type', 'comp1_letter', 'comp2_letter',
         'assignment_status_1', 'assignment_status_2',
-        'gaia_id_1', 'gaia_id_2', 'best_gaia_id_1', 'best_gaia_id_2',
+        'gaia_id_1', 'gaia_id_2', 'best_gaia_id_1', 'best_gaia_id_2', 'dr3_id_1', 'dr3_id_2',
         'best_bayes_model_1', 'best_bayes_model_2', 'bayes_model_1', 'bayes_model_2',
         'wds_ra_1', 'wds_dec_1', 'wds_ra_2', 'wds_dec_2', 'in_elbadry_2021',
         'completeness_flag_assigned', 'source_origin_1', 'source_origin_2',

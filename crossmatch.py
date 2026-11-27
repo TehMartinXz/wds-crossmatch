@@ -3,7 +3,8 @@ WDS component-level crossmatch to Gaia DR3.
 
 The calculation uses the following algorithm:
 
-1. Propagate WDS component coordinates from epoch 2000.0 to Gaia epoch 2016.0
+1. Propagate WDS component coordinates from epoch 2000.0 to the Gaia reference
+   epoch (2016.0 for DR3, 2017.5 for DR4; see GAIA_RELEASE)
    on the celestial sphere using the WDS proper-motion vector.
 2. Query Gaia DR3 for a 15-arcsec RAW sample and a 15-arcsec 2-arcmin
    displaced control sample.
@@ -165,16 +166,20 @@ ARI_TAP_URL = "https://gaia.ari.uni-heidelberg.de/tap"
 # Multithreading and TAP Limits Optimized
 ARI_BATCH_SIZE = 25000
 ESA_BATCH_SIZE = 25000
-MAX_TAP_THREADS = 5 # You can try increasing this number, but if you start getting "[Errno 11001] getaddrinfo failed" errors, consider reducing it.
+MAX_TAP_THREADS = 5
+
+# Each TAP batch is attempted up to TAP_MAX_ATTEMPTS times, TAP_RETRY_WAIT_S apart.
+TAP_MAX_ATTEMPTS = 3
+TAP_RETRY_WAIT_S = 10
 
 # Enable testing mode
 test = False
 
 DEFAULT_COMPONENTS_FILE = "./data/wds_components.summ.txt"
-DEFAULT_OUTPUT_FILE = "./outputs/13-11-2026-crossmatch/components_crossmatch_bayesian.csv"
-DEFAULT_CANDIDATE_OUTPUT_FILE = "./outputs/13-11-2026-crossmatch/components_crossmatch_candidates_scored.csv"
-DEFAULT_MODEL_SUMMARY_FILE = "./outputs/13-11-2026-crossmatch/components_crossmatch_model_summary.csv"
-DEFAULT_MODEL_ARRAYS_FILE = "./outputs/13-11-2026-crossmatch/components_crossmatch_model_arrays.npz"
+DEFAULT_OUTPUT_FILE = "./outputs/components_crossmatch_bayesian.csv"
+DEFAULT_CANDIDATE_OUTPUT_FILE = "./outputs/components_crossmatch_candidates_scored.csv"
+DEFAULT_MODEL_SUMMARY_FILE = "./outputs/components_crossmatch_model_summary.csv"
+DEFAULT_MODEL_ARRAYS_FILE = "./outputs/components_crossmatch_model_arrays.npz"
 
 if test:
     DEFAULT_COMPONENTS_FILE = "./example_data/wds_components.summ.extended.txt"
@@ -183,7 +188,55 @@ if test:
     DEFAULT_MODEL_SUMMARY_FILE = "./example_outputs/components_crossmatch_model_summary.csv"
     DEFAULT_MODEL_ARRAYS_FILE = "./example_outputs/components_crossmatch_model_arrays.npz"
 
-gaia_epoch = 2016.0
+# -----------------------------------------------------------------------------
+# Gaia data release. Only GAIA_RELEASE needs to be changed; everything else is
+# derived from the table below. For DR4 the homogeneous astrometry of
+# all_source_astrometry is used (AGIS, single-star model for every source), which
+# is the equivalent of the DR3 gaia_source table. The photometry, the NSS flag and
+# the radial velocity are joined with their DR3 column names, so the rest of this
+# script and summary.py are unchanged. Table names may differ between TAP
+# services and should be checked for each one. The ra_j2016/dec_j2016 columns keep
+# their names for compatibility but are given at the epoch of the selected
+# release (gaia_epoch).
+# -----------------------------------------------------------------------------
+GAIA_RELEASE = "dr3"     # "dr3" or "dr4"
+
+_DR4_PHOT = "LEFT OUTER JOIN gaiadr4.all_source_photometry AS p ON p.source_id = g.source_id"
+GAIA_RELEASES = {
+    "dr3": {
+        "epoch": 2016.0,
+        "esa_table": "gaiadr3.gaia_source",
+        "ari_table": "gaiadr3.gaia_source",
+        "ari_model_table": "gaiadr3.gaia_source_lite",
+        "model_select": "g.source_id, g.ra, g.dec, g.phot_g_mean_mag",
+        "model_joins": "",
+        "full_select": "g.*",
+        "full_joins": "",
+        "dr3_neighbourhood": None,
+    },
+    "dr4": {
+        "epoch": 2017.5,
+        "esa_table": "gaiadr4.all_source_astrometry",
+        "ari_table": "gaiadr4.all_source_astrometry",
+        "ari_model_table": "gaiadr4.all_source_astrometry",
+        "model_select": "g.source_id, g.ra, g.dec, p.phot_g_mean_mag",
+        "model_joins": _DR4_PHOT,
+        "full_select": (
+            "g.*, p.phot_g_mean_mag, p.phot_bp_mean_mag, p.phot_rp_mean_mag, p.bp_rp, "
+            "f.non_single_star, r.radial_velocity_single AS radial_velocity, "
+            "r.radial_velocity_single_error AS radial_velocity_error"
+        ),
+        "full_joins": (
+            _DR4_PHOT
+            + " LEFT OUTER JOIN gaiadr4.all_source_flags AS f ON f.source_id = g.source_id"
+            + " LEFT OUTER JOIN gaiadr4.all_source_rvs AS r ON r.source_id = g.source_id"
+        ),
+        "dr3_neighbourhood": "gaiadr4.dr3_neighbourhood",
+    },
+}
+GAIA = GAIA_RELEASES[GAIA_RELEASE]
+
+gaia_epoch = GAIA["epoch"]
 wds_epoch = 2000.0
 
 # WDS summary note codes indicating that the listed magnitudes are not V-like:
@@ -531,8 +584,26 @@ def get_displaced_coordinates(ra_deg, dec_deg):
 
     return displaced.ra.deg, displaced.dec.deg
 
-def _worker_esa(batch_table, radius_deg, gaia_select, batch_num, n_batches):
-    """Thread worker for ESA async queries."""
+def _with_retries(label, batch_num, n_batches, query_fn):
+    """Run one batch query, retrying it up to TAP_MAX_ATTEMPTS times."""
+    for attempt in range(1, TAP_MAX_ATTEMPTS + 1):
+        try:
+            result = query_fn()
+        except Exception as exc:
+            if attempt == TAP_MAX_ATTEMPTS:
+                raise RuntimeError(
+                    f"{label} Gaia TAP failed on batch {batch_num} after {attempt} attempts."
+                ) from exc
+            print(f"  {label} error on Batch {batch_num}: {exc}. "
+                  f"Retrying {attempt}/{TAP_MAX_ATTEMPTS - 1}...")
+            time.sleep(TAP_RETRY_WAIT_S)
+            continue
+        print(f"  [{label}] Batch {batch_num} / {n_batches} matched {len(result)} sources.")
+        return result
+
+
+def _worker_esa(batch_table, radius_deg, gaia_select, gaia_table, joins=""):
+    """Asynchronous ESA query for one batch."""
     adql_query = f"""
     SELECT
         u.upload_id, u.wds_id, u.component, u.wds_mag, u.gal_b,
@@ -542,28 +613,41 @@ def _worker_esa(batch_table, radius_deg, gaia_select, batch_num, n_batches):
             POINT('ICRS', g.ra, g.dec)
         ) * 3600.0 AS dist_arcsec
     FROM TAP_UPLOAD.my_table AS u
-    JOIN gaiadr3.gaia_source AS g
+    JOIN {gaia_table} AS g
     ON 1 = CONTAINS(
         POINT('ICRS', u.ra_target, u.dec_target),
         CIRCLE('ICRS', g.ra, g.dec, {radius_deg})
     )
+    {joins}
     """
-    max_retries = 3
-    for attempt in range(max_retries):
-        try:
-            job = Gaia.launch_job_async(
-                query=adql_query,
-                upload_resource=batch_table,
-                upload_table_name="my_table"
-            )
-            batch_results = job.get_results()
-            print(f"  [ESA] Batch {batch_num} / {n_batches} matched {len(batch_results)} sources.")
-            return batch_results
-        except Exception as exc:
-            print(f"  ESA error on Batch {batch_num}: {exc}. Retrying {attempt + 1}/{max_retries}...")
-            time.sleep(10)
-            if attempt == max_retries - 1:
-                raise RuntimeError(f"ESA Gaia TAP failed on batch {batch_num}.") from exc
+    job = Gaia.launch_job_async(
+        query=adql_query,
+        upload_resource=batch_table,
+        upload_table_name="my_table"
+    )
+    return job.get_results()
+
+
+def _run_batches(label, upload_table, batch_size, worker):
+    """Run all batches in parallel. The batches are stacked in batch order, not
+    in order of completion, so that row_id is the same in every run."""
+    n_batches = int(np.ceil(len(upload_table) / batch_size))
+    results = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_TAP_THREADS) as executor:
+        futures = {}
+        for i in range(0, len(upload_table), batch_size):
+            batch_table = upload_table[i:i + batch_size]
+            batch_num = (i // batch_size) + 1
+            query_fn = (lambda bt=batch_table: worker(bt))
+            futures[executor.submit(_with_retries, label, batch_num, n_batches, query_fn)] = batch_num
+        for future in concurrent.futures.as_completed(futures):
+            results[futures[future]] = future.result()
+
+    if not results:
+        return Table()
+    stacked_table = vstack([results[k] for k in sorted(results)], metadata_conflicts="silent")
+    stacked_table["row_id"] = np.arange(len(stacked_table))
+    return stacked_table
 
 
 def query_gaia_batches_esa(wds_df, is_displaced=False, model_sample=False):
@@ -589,53 +673,35 @@ def query_gaia_batches_esa(wds_df, is_displaced=False, model_sample=False):
     if is_displaced:
         radius_deg = model_radius_deg
         full_gaia_columns = False
-        mode_str = "DISPLACED MODEL (15 arcsec, Background)"
+        mode_str = f"DISPLACED MODEL ({radius_deg * 3600:g} arcsec, Background)"
     elif model_sample:
         radius_deg = model_radius_deg
         full_gaia_columns = False
-        mode_str = "RAW MODEL (15 arcsec, True+Background)"
+        mode_str = f"RAW MODEL ({radius_deg * 3600:g} arcsec, True+Background)"
     else:
         radius_deg = assignment_radius_deg
         full_gaia_columns = True
-        mode_str = "RAW CATALOG (5 arcsec, full Gaia output)"
+        mode_str = f"RAW CATALOG ({radius_deg * 3600:g} arcsec, full Gaia output)"
 
     batch_size = ESA_BATCH_SIZE
     print(f"\n--- Starting Parallel Gaia TAP Queries from ESA: {mode_str} ---")
 
-    gaia_select = (
-        "g.*"
-        if full_gaia_columns
-        else "g.source_id, g.ra, g.dec, g.phot_g_mean_mag"
-    )
+    gaia_table = GAIA["esa_table"]
+    gaia_select = GAIA["full_select"] if full_gaia_columns else GAIA["model_select"]
+    joins = GAIA["full_joins"] if full_gaia_columns else GAIA["model_joins"]
 
+    print(f"Gaia {GAIA_RELEASE.upper()}: {gaia_table}")
     if not full_gaia_columns:
         print("Model query: requesting minimal Gaia columns only.")
 
-    n_batches = int(np.ceil(len(upload_table) / batch_size))
-    all_results = []
-    
-    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_TAP_THREADS) as executor:
-        futures = []
-        for i in range(0, len(upload_table), batch_size):
-            batch_table = upload_table[i:i + batch_size]
-            batch_num = (i // batch_size) + 1
-            futures.append(
-                executor.submit(_worker_esa, batch_table, radius_deg, gaia_select, batch_num, n_batches)
-            )
-            
-        for future in concurrent.futures.as_completed(futures):
-            all_results.append(future.result())
-
-    if not all_results:
-        return Table()
-
-    stacked_table = vstack(all_results, metadata_conflicts="silent")
-    stacked_table["row_id"] = np.arange(len(stacked_table))
-    return stacked_table
+    return _run_batches(
+        "ESA", upload_table, batch_size,
+        lambda bt: _worker_esa(bt, radius_deg, gaia_select, gaia_table, joins),
+    )
 
 
-def _worker_ari(batch_table, radius_deg, gaia_select, gaia_table, batch_num, n_batches):
-    """Thread worker for ARI Heidelberg async queries."""
+def _worker_ari(batch_table, radius_deg, gaia_select, gaia_table, joins=""):
+    """Asynchronous ARI Heidelberg query for one batch."""
     tap = TapPlus(url=ARI_TAP_URL)
     adql_query = f"""
     SELECT
@@ -651,23 +717,14 @@ def _worker_ari(batch_table, radius_deg, gaia_select, gaia_table, batch_num, n_b
         POINT('', g.ra, g.dec),
         CIRCLE('', u.ra_target, u.dec_target, {radius_deg:.12f})
     ) = 1
+    {joins}
     """
-    max_retries = 3
-    for attempt in range(max_retries):
-        try:
-            job = tap.launch_job_async(
-                query=adql_query,
-                upload_resource=batch_table,
-                upload_table_name="my_table"
-            )
-            batch_results = job.get_results()
-            print(f"  [ARI] Batch {batch_num} / {n_batches} matched {len(batch_results)} sources.")
-            return batch_results
-        except Exception as exc:
-            print(f"  ARI error on Batch {batch_num}: {exc}. Retrying {attempt + 1}/{max_retries}...")
-            time.sleep(10)
-            if attempt == max_retries - 1:
-                raise RuntimeError(f"ARI Gaia TAP failed on batch {batch_num} after {max_retries} attempts.") from exc
+    job = tap.launch_job_async(
+        query=adql_query,
+        upload_resource=batch_table,
+        upload_table_name="my_table"
+    )
+    return job.get_results()
 
 
 def query_gaia_batches_ari(wds_df, is_displaced=False, model_sample=False):
@@ -693,55 +750,32 @@ def query_gaia_batches_ari(wds_df, is_displaced=False, model_sample=False):
     if is_displaced:
         radius_deg = model_radius_deg
         full_gaia_columns = False
-        mode_str = "DISPLACED MODEL (15 arcsec, Background)"
+        mode_str = f"DISPLACED MODEL ({radius_deg * 3600:g} arcsec, Background)"
     elif model_sample:
         radius_deg = model_radius_deg
         full_gaia_columns = False
-        mode_str = "RAW MODEL (15 arcsec, True+Background)"
+        mode_str = f"RAW MODEL ({radius_deg * 3600:g} arcsec, True+Background)"
     else:
         radius_deg = assignment_radius_deg
         full_gaia_columns = True
-        mode_str = "RAW CATALOG (5 arcsec, full Gaia output)"
+        mode_str = f"RAW CATALOG ({radius_deg * 3600:g} arcsec, full Gaia output)"
 
     batch_size = ARI_BATCH_SIZE
     
-    gaia_table = (
-        "gaiadr3.gaia_source"
-        if full_gaia_columns
-        else "gaiadr3.gaia_source_lite"
-    )
-    gaia_select = (
-        "g.*"
-        if full_gaia_columns
-        else "g.source_id, g.ra, g.dec, g.phot_g_mean_mag"
-    )
+    gaia_table = GAIA["ari_table"] if full_gaia_columns else GAIA["ari_model_table"]
+    gaia_select = GAIA["full_select"] if full_gaia_columns else GAIA["model_select"]
+    joins = GAIA["full_joins"] if full_gaia_columns else GAIA["model_joins"]
 
     print(f"\n--- Starting Parallel Gaia TAP Queries from ARI Heidelberg: {mode_str} ---")
-    print(f"ARI table: {gaia_table}; TAP_UPLOAD batch size: {batch_size}; Workers: {MAX_TAP_THREADS}")
+    print(f"Gaia {GAIA_RELEASE.upper()}; ARI table: {gaia_table}; TAP_UPLOAD batch size: {batch_size}; "
+          f"Workers: {MAX_TAP_THREADS}")
     if not full_gaia_columns:
-        print("Model query: requesting minimal Gaia columns from gaia_source_lite.")
+        print("Model query: requesting minimal Gaia columns.")
 
-    n_batches = int(np.ceil(len(upload_table) / batch_size))
-    all_results = []
-    
-    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_TAP_THREADS) as executor:
-        futures = []
-        for i in range(0, len(upload_table), batch_size):
-            batch_table = upload_table[i:i + batch_size]
-            batch_num = (i // batch_size) + 1
-            futures.append(
-                executor.submit(_worker_ari, batch_table, radius_deg, gaia_select, gaia_table, batch_num, n_batches)
-            )
-            
-        for future in concurrent.futures.as_completed(futures):
-            all_results.append(future.result())
-
-    if not all_results:
-        return Table()
-
-    stacked_table = vstack(all_results, metadata_conflicts="silent")
-    stacked_table["row_id"] = np.arange(len(stacked_table))
-    return stacked_table
+    return _run_batches(
+        "ARI", upload_table, batch_size,
+        lambda bt: _worker_ari(bt, radius_deg, gaia_select, gaia_table, joins),
+    )
 
 
 def query_gaia_selected_backend(wds_df, backend, is_displaced=False, model_sample=False):
@@ -782,6 +816,65 @@ def _file_fingerprint(path, n_chars=12):
     return digest.hexdigest()[:n_chars]
 
 
+DR3_MAP_BATCH_SIZE = 50000
+
+
+def _launch_upload_query(backend, adql, upload_table):
+    """Asynchronous query with an uploaded table on the selected backend."""
+    if backend == "esa":
+        job = Gaia.launch_job_async(query=adql, upload_resource=upload_table,
+                                    upload_table_name="my_table")
+    else:
+        tap = TapPlus(url=ARI_TAP_URL)
+        job = tap.launch_job_async(query=adql, upload_resource=upload_table,
+                                   upload_table_name="my_table")
+    return job.get_results()
+
+
+def attach_dr3_source_ids(final_df, backend):
+    """DR4 only: add the DR3 source_id of every Gaia source in the catalog,
+    using dr3_neighbourhood (rows with probable_match true; if several, the
+    closest one). New columns: <prefix>_dr3_source_id for the assigned, best,
+    shared and effective sources. They link the catalog to El-Badry et al.
+    (2021) and to the USNO associations, which use DR3 identifiers."""
+    table_name = GAIA["dr3_neighbourhood"]
+    if not table_name:
+        return final_df
+    prefixes = [c[:-len("_source_id")] for c in ("assigned_source_id", "best_source_id",
+                                                 "shared_source_id", "effective_source_id")
+                if c in final_df.columns]
+    ids = pd.unique(pd.concat([pd.to_numeric(final_df[f"{p}_source_id"], errors="coerce")
+                               for p in prefixes]).dropna().astype("int64"))
+    ids = np.sort(ids)
+    print(f"\nMapping {len(ids)} Gaia {GAIA_RELEASE.upper()} sources to DR3 via {table_name}...")
+    adql = f"""
+    SELECT u.source_id, n.dr3_source_id, n.angular_distance, n.probable_match
+    FROM TAP_UPLOAD.my_table AS u
+    JOIN {table_name} AS n ON n.source_id = u.source_id
+    """
+    n_batches = int(np.ceil(len(ids) / DR3_MAP_BATCH_SIZE))
+    parts = []
+    for k in range(n_batches):
+        chunk = ids[k * DR3_MAP_BATCH_SIZE:(k + 1) * DR3_MAP_BATCH_SIZE]
+        upload = Table({"source_id": chunk})
+        res = _with_retries("DR3 map", k + 1, n_batches,
+                            lambda up=upload: _launch_upload_query(backend, adql, up))
+        parts.append(res.to_pandas())
+    m = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(
+        columns=["source_id", "dr3_source_id", "angular_distance", "probable_match"])
+    m["probable_match"] = m["probable_match"].astype(str).str.strip().str.lower().isin(["true", "1", "t"])
+    m = m[m["probable_match"]].sort_values(["source_id", "angular_distance"])
+    n_multiple = int(m.duplicated("source_id").sum())
+    best = m.drop_duplicates("source_id").set_index("source_id")["dr3_source_id"]
+    for p in prefixes:
+        src = pd.to_numeric(final_df[f"{p}_source_id"], errors="coerce").astype("Int64")
+        final_df[f"{p}_dr3_source_id"] = src.map(best).astype("Int64")
+    n_same = int((best.index.to_numpy() == best.to_numpy()).sum())
+    print(f"  with a probable DR3 match: {len(best)} of {len(ids)}; same source_id as in DR3: {n_same}; "
+          f"sources with several probable matches (closest kept): {n_multiple}")
+    return final_df
+
+
 def query_gaia_cached(wds_df, backend, components_file,
                       is_displaced=False, model_sample=False):
     """On-disk cache wrapper around query_gaia_selected_backend.
@@ -795,6 +888,8 @@ def query_gaia_cached(wds_df, backend, components_file,
     table), delete the cache/ directory manually before re-running.
     """
     role = ("displaced" if is_displaced else "raw") + ("_model" if model_sample else "_catalog")
+    if GAIA_RELEASE != "dr3":
+        role += f"_{GAIA_RELEASE}"        # DR3 cache files keep their original names
     fingerprint = _file_fingerprint(components_file)
     cache_path = os.path.join(CACHE_DIR, f"gaia_{role}_{backend}_{fingerprint}.vot")
 
@@ -2642,6 +2737,9 @@ def main(argv=None):
 
     # 10b. Shared sources (component-level rules; no thresholds).
     final_matches = resolve_shared_sources(final_matches)
+
+    # 10c. DR4 only: DR3 source_id of each source (El-Badry et al. 2021, USNO).
+    final_matches = attach_dr3_source_ids(final_matches, args.backend)
 
     # 11. Save final output: one row per WDS component.
     final_matches.to_csv(args.output, index=False)
