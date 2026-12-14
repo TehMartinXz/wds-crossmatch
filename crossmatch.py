@@ -125,13 +125,18 @@ Both retrieval services use the same downstream calibration and assignment.
 
 import argparse
 import os
+from decimal import Decimal, InvalidOperation
+
 import numpy as np
 import pandas as pd
 import time
+import threading
+import sys
+import io
+import contextlib
 import warnings
 import re
 import hashlib
-import glob
 import concurrent.futures
 
 from astroquery.gaia import Gaia
@@ -144,11 +149,22 @@ from scipy.ndimage import percentile_filter
 from scipy.optimize import curve_fit, linear_sum_assignment, least_squares, OptimizeWarning
 
 
-
 # -----------------------------------------------------------------------------
 # Production configuration
 # -----------------------------------------------------------------------------
-DEFAULT_GAIA_BACKEND = "ari" # "ari" or "esa"
+DEFAULT_GAIA_BACKEND = "esa" # "ari" or "esa"
+
+# Log in to the ESA archive (used only with the "esa" backend). Anonymous ESA
+# queries are limited in returned rows and execution time, which can silently
+# truncate the batches, so logging in is strongly recommended. The credentials
+# are read from a .env file in the folder of this script, with the lines
+#     GAIA_USER=your_user
+#     GAIA_PASSWORD=your_password
+# Environment variables with the same names take precedence over the file.
+# Keep the .env file out of version control.
+ESA_LOGIN = True
+ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+
 FIT_MAX_NFEV = 10000
 # Seven fixed Gaussian starts; no random-number generator is used.
 DETERMINISTIC_START_SPECS = [
@@ -160,33 +176,51 @@ DETERMINISTIC_START_SPECS = [
     ("uniform_mid_w0p5", "uniform_mid", 0.5),
     ("uniform_mid_w2", "uniform_mid", 2.0),
 ]
-FIT_AUDIT = []
 ARI_TAP_URL = "https://gaia.ari.uni-heidelberg.de/tap"
 
 # Multithreading and TAP Limits Optimized
-ARI_BATCH_SIZE = 25000
-ESA_BATCH_SIZE = 25000
+# Largest number of uploaded rows per TAP query: cone searches of the
+# cross-match (ARI, ESA), DR3 identifier lookups (dr3_neighbourhood), DR3
+# cone fallback.
+ARI_BATCH_SIZE = 30000 #30000
+ESA_BATCH_SIZE = 30000 #30000
+DR3_MAP_BATCH_SIZE = 60000 #60000
+DR3_CONE_BATCH_SIZE = 15000 #15000
 MAX_TAP_THREADS = 5
+# True: the batches of every TAP query are split into a multiple of
+# MAX_TAP_THREADS batches of nearly equal size, at most the batch size of each
+# query (see _batch_bounds), so that every round of parallel uploads is full.
+# False: fixed batches of exactly that size (the last one smaller). The results
+# are the same either way; only the number and size of the uploads change.
+BALANCE_BATCHES = True
 
 # Each TAP batch is attempted up to TAP_MAX_ATTEMPTS times, TAP_RETRY_WAIT_S apart.
-TAP_MAX_ATTEMPTS = 3
-TAP_RETRY_WAIT_S = 10
+TAP_MAX_ATTEMPTS = 10
+TAP_RETRY_WAIT_S = 120
 
-# Enable testing mode
-test = False
-
-DEFAULT_COMPONENTS_FILE = "./data/wds_components.summ.txt"
-DEFAULT_OUTPUT_FILE = "./outputs/components_crossmatch_bayesian.csv"
-DEFAULT_CANDIDATE_OUTPUT_FILE = "./outputs/components_crossmatch_candidates_scored.csv"
-DEFAULT_MODEL_SUMMARY_FILE = "./outputs/components_crossmatch_model_summary.csv"
-DEFAULT_MODEL_ARRAYS_FILE = "./outputs/components_crossmatch_model_arrays.npz"
-
-if test:
-    DEFAULT_COMPONENTS_FILE = "./example_data/wds_components.summ.extended.txt"
-    DEFAULT_OUTPUT_FILE = "./example_outputs/components_crossmatch_bayesian.csv"
-    DEFAULT_CANDIDATE_OUTPUT_FILE = "./example_outputs/components_crossmatch_candidates_scored.csv"
-    DEFAULT_MODEL_SUMMARY_FILE = "./example_outputs/components_crossmatch_model_summary.csv"
-    DEFAULT_MODEL_ARRAYS_FILE = "./example_outputs/components_crossmatch_model_arrays.npz"
+# ESA jobs: polling interval and the longest wait for one job (queue + the
+# archive's 2 h execution limit). Poll errors do not resubmit the job.
+ESA_POLL_INTERVAL_S = 30
+# Delete each ESA job from the archive once its results are read. False keeps
+# the jobs (query, phase, results) listed in the account; a job abandoned after
+# ESA_JOB_MAX_WAIT_S is aborted either way, so it does not keep running.
+ESA_DELETE_JOBS = False
+# ESA cone join through source_id ranges. The archive's planner does not use the
+# spatial index when the cone is joined to an uploaded table (a 3-row upload took
+# over 10 min against all_source_astrometry, while a single literal cone takes
+# seconds). source_id encodes the HEALPix level-12 pixel (nested) of the source,
+# so each target is uploaded once per pixel that its cone, widened by
+# SOURCE_ID_MARGIN_ARCSEC, touches, and the join uses the source_id index
+# (BETWEEN) before the exact CONTAINS test. The margin covers sources whose
+# position has moved from the pixel encoded at creation (high proper motion).
+ESA_SOURCE_ID_RANGE_JOIN = True
+SOURCE_ID_MARGIN_ARCSEC = 60.0
+ESA_JOB_MAX_WAIT_S = 4 * 3600
+# Download of a completed ESA job: attempts and wait between them.
+ESA_DOWNLOAD_ATTEMPTS = 5
+ESA_DOWNLOAD_WAIT_S = 60
+# After an HTTP 401, at most one new ESA login per this interval.
+ESA_RELOGIN_MIN_INTERVAL_S = 60
 
 # -----------------------------------------------------------------------------
 # Gaia data release. Only GAIA_RELEASE needs to be changed; everything else is
@@ -199,7 +233,28 @@ if test:
 # their names for compatibility but are given at the epoch of the selected
 # release (gaia_epoch).
 # -----------------------------------------------------------------------------
-GAIA_RELEASE = "dr3"     # "dr3" or "dr4"
+GAIA_RELEASE = "dr4"     # "dr3" or "dr4"
+
+# Enable testing mode
+test = False
+
+DEFAULT_COMPONENTS_FILE = "./data/wds_components.summ.txt"
+DEFAULT_OUTPUT_FILE = "./outputs/" + GAIA_RELEASE.upper() + "/components_crossmatch_bayesian.csv"
+DEFAULT_CANDIDATE_OUTPUT_FILE = "./outputs/" + GAIA_RELEASE.upper() + "/components_crossmatch_candidates_scored.csv"
+DEFAULT_MODEL_SUMMARY_FILE = "./outputs/" + GAIA_RELEASE.upper() + "/components_crossmatch_model_summary.csv"
+DEFAULT_MODEL_ARRAYS_FILE = "./outputs/" + GAIA_RELEASE.upper() + "/components_crossmatch_model_arrays.npz"
+# On-disk cache of the Gaia queries. Test-mode files go to the same folder,
+# with CACHE_NAME_TAG in their names.
+CACHE_DIR = "./cache"
+CACHE_NAME_TAG = ""
+
+if test:
+    DEFAULT_COMPONENTS_FILE = "./example_data/wds_components.summ.extended.txt"
+    DEFAULT_OUTPUT_FILE = "./example_outputs/" + GAIA_RELEASE.upper() + "/components_crossmatch_bayesian.csv"
+    DEFAULT_CANDIDATE_OUTPUT_FILE = "./example_outputs/" + GAIA_RELEASE.upper() + "/components_crossmatch_candidates_scored.csv"
+    DEFAULT_MODEL_SUMMARY_FILE = "./example_outputs/" + GAIA_RELEASE.upper() + "/components_crossmatch_model_summary.csv"
+    DEFAULT_MODEL_ARRAYS_FILE = "./example_outputs/" + GAIA_RELEASE.upper() + "/components_crossmatch_model_arrays.npz"
+    CACHE_NAME_TAG = "_test"
 
 _DR4_PHOT = "LEFT OUTER JOIN gaiadr4.all_source_photometry AS p ON p.source_id = g.source_id"
 GAIA_RELEASES = {
@@ -213,16 +268,18 @@ GAIA_RELEASES = {
         "full_select": "g.*",
         "full_joins": "",
         "dr3_neighbourhood": None,
+        "where": "",
+        "cache_tag": "",
     },
     "dr4": {
         "epoch": 2017.5,
         "esa_table": "gaiadr4.all_source_astrometry",
         "ari_table": "gaiadr4.all_source_astrometry",
         "ari_model_table": "gaiadr4.all_source_astrometry",
-        "model_select": "g.source_id, g.ra, g.dec, p.phot_g_mean_mag",
+        "model_select": "g.source_id, g.ra, g.dec, p.phot_g_mean_mag, g.raw_g_mean_mag, p.unreliable_g",
         "model_joins": _DR4_PHOT,
         "full_select": (
-            "g.*, p.phot_g_mean_mag, p.phot_bp_mean_mag, p.phot_rp_mean_mag, p.bp_rp, "
+            "g.*, p.phot_g_mean_mag, p.unreliable_g, p.phot_bp_mean_mag, p.phot_rp_mean_mag, p.bp_rp, "
             "f.non_single_star, r.radial_velocity_single AS radial_velocity, "
             "r.radial_velocity_single_error AS radial_velocity_error"
         ),
@@ -232,9 +289,79 @@ GAIA_RELEASES = {
             + " LEFT OUTER JOIN gaiadr4.all_source_rvs AS r ON r.source_id = g.source_id"
         ),
         "dr3_neighbourhood": "gaiadr4.dr3_neighbourhood",
+        # Resolved-pair products (Dsilva et al. 2026), looked up by source_id.
+        "nss_resolved_pair": "gaiadr4.nss_resolved_pair",
+        "optical_pair": "gaiadr4.optical_pair",
+        "nss_multiplicity": "gaiadr4.nss_multiplicity",
+        # Single-source NSS solutions: table -> extra columns (besides
+        # solution_type). A source can have solutions in several tables.
+        "nss_solution_tables": {
+            "gaiadr4.nss_two_body_orbit": ["period"],
+            "gaiadr4.nss_multiple_orbits": ["period", "period2"],
+            "gaiadr4.nss_acceleration_astro": [],
+            "gaiadr4.nss_non_linear_spectro": [],
+            "gaiadr4.nss_vim_fl": [],
+            # Supplementary tables (DR4 known issue, 2 Dec 2026): solutions,
+            # mainly of bright sources, published late and not counted in the
+            # non_single_star flag (Arenou et al. 2026, Table 1).
+            "gaiadr4.nss_two_body_orbit_supp": ["period"],
+            "gaiadr4.nss_acceleration_astro_supp": [],
+            "gaiadr4.nss_multiple_orbits_supp": ["period", "period2"],
+        },
+        # Supplementary resolved pairs: they complement or supersede
+        # nss_resolved_pair (DR4 known issue); a pair in both takes the
+        # solution of the supplementary table.
+        "nss_resolved_pair_supp": "gaiadr4.nss_resolved_pair_supp",
+        # Values looked up by source_id after the assignment (attach_adopted_values):
+        # the astrometry and radial velocity that gaia_source consolidates for
+        # each source (astrometry_origin, radial_velocity_origin; e.g. the
+        # barycentric solution of an NSS orbit), the RV-variability statistics
+        # of all_source_rvs, and the FLAME masses of ap_xp. gaia_source columns
+        # are stored as <prefix>_gs_<column>, the others as <prefix>_<column>.
+        "adopted_tables": {
+            "gaiadr4.gaia_source": ["astrometry_origin", "parallax", "parallax_error", "pmra", "pmra_error",
+                                    "pmdec", "pmdec_error", "tentative_parallax_bias", "radial_velocity",
+                                    "radial_velocity_error", "radial_velocity_origin",
+                                    "external_apparent_grvs"],
+            "gaiadr4.all_source_rvs": ["rv_chisq_pvalue", "rv_renormalised_gof", "rv_nb_stat_transits_robust"],
+            "gaiadr4.ap_xp": ["mass_flame", "mass_flame_lower", "mass_flame_upper", "gravredshift_flame",
+                              "flags_flame"],
+        },
+        # Gaia DR4 known issue (2 Dec 2026): gaia_source has no parallax nor
+        # proper motion for all JerkColour, OrbitalPoorlyConstrained and
+        # AstroSpectroSB2 solutions; they are taken from the NSS tables
+        # (recover_nss_astrometry). astrometry_origin -> (table, solution types).
+        "nss_missing_astrometry": {
+            "nss_acceleration_astro": ("gaiadr4.nss_acceleration_astro", ("JerkColour",)),
+            "nss_two_body_orbit": ("gaiadr4.nss_two_body_orbit",
+                                   ("OrbitalPoorlyConstrained", "AstroSpectroSB2")),
+        },
+        # all_source_astrometry also holds sources flagged as potentially
+        # spurious (e.g. diffraction spikes around bright stars); keep only
+        # spurious_class = 0, in both the true and the displaced queries.
+        "where": "WHERE g.spurious_class = 0",
+        # Bump this tag whenever the query (filter or columns) changes, so old
+        # cache files are never reused.
+        "cache_tag": "_nospur_gstar",
     },
 }
 GAIA = GAIA_RELEASES[GAIA_RELEASE]
+
+# DR4 only: DR3 identifiers of the DR4 sources (attach_dr3_source_ids).
+# dr3_neighbourhood.probable_match needs a separation below 60 mas AND
+# -0.25 <= G(DR4) - G(DR3) <= 0.35. The photometric part fails for components of
+# close pairs (DR3 G blended), for sources without DR4 phot_g_mean_mag (null
+# difference) and for saturated stars. With the fallback, a source without a
+# probable match takes its closest DR3 neighbour within DR3_POSITION_MATCH_MAS,
+# whatever the magnitude difference, if no other source of the catalog already
+# took that DR3 source. Column <prefix>_dr3_match says which rule was used.
+DR3_MAP_POSITION_FALLBACK = True
+DR3_POSITION_MATCH_MAS = 60.0
+# Sources still without a DR3 identifier (for instance, absent from
+# dr3_neighbourhood because they are not in gaiadr4.gaia_source) are matched by
+# position to gaiadr3.gaia_source: DR4 position propagated to J2016.0 with the
+# DR4 proper motion, closest DR3 source within DR3_POSITION_MATCH_MAS.
+DR3_MAP_CONE_FALLBACK = True
 
 gaia_epoch = GAIA["epoch"]
 wds_epoch = 2000.0
@@ -254,6 +381,18 @@ SHARED_SOURCE_PROB_TIE = 1e-12
 # for the best-match/candidate stage. Keep those roles separate here.
 MODEL_RADIUS_ARCSEC = 15.0
 ASSIGNMENT_RADIUS_ARCSEC = 5.0
+# The posteriors are read from a grid, so two candidates of the same record can
+# have exactly the same log-odds (same cell, or both at the clip). The
+# Hungarian solver then picks by index order. A cost of ASSIGNMENT_TIE_EPS per
+# arcsec of distance breaks those ties in favour of the closer candidate; it is
+# far below any real log-odds difference. Margins below 1e-6 are therefore
+# ties broken by distance.
+ASSIGNMENT_TIE_EPS = 1e-7
+# DR4: all_source_astrometry keeps both sources of a duplication (sources
+# within 0.12 arcsec merged by the processing). The loser has
+# astrometric_duplicate_source_id != source_id (quality_flag bit 3). Drop it
+# where that column was retrieved (the catalog query, g.*).
+DROP_DUPLICATE_LOSERS = True
 model_radius_deg = MODEL_RADIUS_ARCSEC / 3600.0
 assignment_radius_deg = ASSIGNMENT_RADIUS_ARCSEC / 3600.0
 
@@ -299,6 +438,14 @@ DMAG_MAX = 22.0
 DMAG_BIN_WIDTH = 0.25
 _N_DMAG_BINS = int(round((DMAG_MAX - DMAG_MIN) / DMAG_BIN_WIDTH))
 dmag_bins = DMAG_MIN + np.arange(_N_DMAG_BINS + 1, dtype=float) * DMAG_BIN_WIDTH
+
+# -----------------------------------------------------------------------------
+# Module state (filled during the run; not configuration)
+# -----------------------------------------------------------------------------
+FIT_AUDIT = []
+_ESA_LOGGED_IN = False
+_ESA_LOGIN_LOCK = threading.Lock()
+_ESA_LAST_RELOGIN = 0.0
 
 # -----------------------------------------------------------------------------
 # Medan et al. (2021) smoothing
@@ -450,6 +597,58 @@ def attach_non_v_flag(table, wds_df):
     return table
 
 
+def drop_duplicate_losers(table, label):
+    """DR4: remove the losers of a duplication (astrometric_duplicate_source_id
+    set and different from source_id). Tables without that column (the model
+    samples, which select few columns) are returned unchanged."""
+    col = "astrometric_duplicate_source_id"
+    if not DROP_DUPLICATE_LOSERS or col not in table.colnames:
+        if DROP_DUPLICATE_LOSERS and GAIA_RELEASE != "dr3":
+            print(f"Duplicate losers: column {col} not in the {label} table; kept.")
+        return table
+    dup = np.ma.asarray(table[col])
+    src = np.asarray(table["source_id"], dtype=np.int64)
+    has = ~np.ma.getmaskarray(dup)
+    loser = has & (np.ma.filled(dup, 0).astype(np.int64) != src)
+    print(f"Duplicate losers removed from the {label} table: {int(loser.sum())} of {len(table)} rows.")
+    return table[~loser]
+
+
+def apply_g_star(table):
+    """Replace missing or unreliable G by the raw IDU magnitude (G*, DR4).
+
+    About 43 million DR4 sources have no calibrated G (phot_g_mean_mag is
+    null) and only raw_g_mean_mag. Following the Gaia DR4 recommendation, G*
+    is phot_g_mean_mag unless it is null or unreliable_g is true, in which
+    case raw_g_mean_mag is used. phot_g_mean_mag is overwritten with G*, so the
+    rest of the script is unchanged; the calibrated value is kept in
+    phot_g_mean_mag_calibrated and the substitution is flagged in g_from_raw.
+    Applied after retrieval (and after reading the cache). No effect on DR3.
+    """
+    if "raw_g_mean_mag" not in table.colnames:
+        return table
+
+    def _float(col):
+        return np.ma.filled(np.ma.asarray(table[col], dtype=float), np.nan)
+
+    g_cal = _float("phot_g_mean_mag")
+    g_raw = _float("raw_g_mean_mag")
+    if "unreliable_g" in table.colnames:
+        flag = np.ma.asarray(table["unreliable_g"])
+        if flag.dtype.kind in "OSU":
+            flag = np.ma.asarray(np.char.lower(np.ma.filled(flag, "").astype(str)) == "true")
+        unreliable = np.ma.filled(flag.astype(bool), False)
+    else:
+        unreliable = np.zeros(len(table), dtype=bool)
+
+    use_raw = (~np.isfinite(g_cal) | unreliable) & np.isfinite(g_raw)
+    table["phot_g_mean_mag_calibrated"] = g_cal
+    table["phot_g_mean_mag"] = np.where(use_raw, g_raw, g_cal)
+    table["g_from_raw"] = use_raw
+    print(f"G*: raw_g_mean_mag used for {int(use_raw.sum())} of {len(table)} rows.")
+    return table
+
+
 def _non_v_mask(df):
     """Boolean array: True where the WDS magnitude is not V-like."""
     if "wds_mag_nonV" not in df.columns:
@@ -584,6 +783,18 @@ def get_displaced_coordinates(ra_deg, dec_deg):
 
     return displaced.ra.deg, displaced.dec.deg
 
+def _short_error(exc, max_len=300):
+    """One-line summary of a TAP error. The archive answers server errors with a
+    full HTML page and Java stack trace; keep only the root-cause message."""
+    import html as _html
+    import re as _re
+    text = _html.unescape(str(exc))
+    found = _re.findall(r"(?:ERROR|Exception|Error):?\s[^<\n\[]{5,}", text)
+    msg = found[-1] if found else text.splitlines()[0] if text else type(exc).__name__
+    msg = " ".join(msg.split())
+    return msg if len(msg) <= max_len else msg[:max_len] + "..."
+
+
 def _with_retries(label, batch_num, n_batches, query_fn):
     """Run one batch query, retrying it up to TAP_MAX_ATTEMPTS times."""
     for attempt in range(1, TAP_MAX_ATTEMPTS + 1):
@@ -594,7 +805,7 @@ def _with_retries(label, batch_num, n_batches, query_fn):
                 raise RuntimeError(
                     f"{label} Gaia TAP failed on batch {batch_num} after {attempt} attempts."
                 ) from exc
-            print(f"  {label} error on Batch {batch_num}: {exc}. "
+            print(f"  {label} error on Batch {batch_num}: {_short_error(exc)}. "
                   f"Retrying {attempt}/{TAP_MAX_ATTEMPTS - 1}...")
             time.sleep(TAP_RETRY_WAIT_S)
             continue
@@ -602,42 +813,250 @@ def _with_retries(label, batch_num, n_batches, query_fn):
         return result
 
 
+def _spread_bits(v):
+    """Put the bits of v (< 2**16) in the even bit positions."""
+    v = v.astype(np.int64)
+    out = np.zeros_like(v)
+    for b in range(16):
+        out |= ((v >> b) & 1) << (2 * b)
+    return out
+
+def healpix_nest_level12(ra_deg, dec_deg):
+    """HEALPix nested pixel index at Nside = 4096 (level 12), pure numpy."""
+    nside = 4096
+    z = np.sin(np.radians(dec_deg))
+    za = np.abs(z)
+    tt = np.mod(np.radians(ra_deg) / (np.pi / 2), 4.0)
+    face = np.empty(z.shape, np.int64); ix = np.empty(z.shape, np.int64); iy = np.empty(z.shape, np.int64)
+    eq = za <= 2.0 / 3.0
+    # equatorial region
+    t1 = nside * (0.5 + tt[eq]); t2 = nside * z[eq] * 0.75
+    jp = (t1 - t2).astype(np.int64); jm = (t1 + t2).astype(np.int64)
+    ifp = jp // nside; ifm = jm // nside
+    face[eq] = np.where(ifp == ifm, ifp | 4, np.where(ifp < ifm, ifp, ifm + 8))
+    ix[eq] = jm & (nside - 1); iy[eq] = nside - (jp & (nside - 1)) - 1
+    # polar caps
+    po = ~eq
+    ntt = np.minimum(tt[po].astype(np.int64), 3); tp = tt[po] - ntt
+    tmp = nside * np.sqrt(3.0 * (1.0 - za[po]))
+    jp = np.minimum((tp * tmp).astype(np.int64), nside - 1)
+    jm = np.minimum(((1.0 - tp) * tmp).astype(np.int64), nside - 1)
+    north = z[po] >= 0
+    face[po] = np.where(north, ntt, ntt + 8)
+    ix[po] = np.where(north, nside - jm - 1, jp)
+    iy[po] = np.where(north, nside - jp - 1, jm)
+    return face * nside * nside + _spread_bits(ix) + (_spread_bits(iy) << 1)
+
+def cone_pixels_level12(ra_deg, dec_deg, radius_arcsec, step_arcsec=8.0):
+    """Level-12 nested pixels touched by a cone, by sampling the disc on a grid
+    (spacing step_arcsec, far below the ~50" pixel size) plus its rim.
+    Returns (row index into the inputs, pixel) pairs, unique per row."""
+    ra0 = np.radians(np.asarray(ra_deg, float)); d0 = np.radians(np.asarray(dec_deg, float))
+    r = radius_arcsec
+    g = np.arange(-r, r + 1e-9, step_arcsec)
+    gx, gy = np.meshgrid(g, g)
+    inside = gx**2 + gy**2 <= r * r
+    ang = np.linspace(0, 2 * np.pi, max(16, int(2 * np.pi * r / step_arcsec)), endpoint=False)
+    xi = np.radians(np.concatenate([gx[inside], r * np.cos(ang)]) / 3600.0)
+    eta = np.radians(np.concatenate([gy[inside], r * np.sin(ang)]) / 3600.0)
+    rho = np.hypot(xi, eta); c = np.arctan(rho)
+    sinc, cosc = np.sin(c), np.cos(c)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ratio = np.where(rho > 0, eta / rho, 0.0)
+    sd, cd = np.sin(d0)[:, None], np.cos(d0)[:, None]
+    dec = np.arcsin(np.clip(cosc * sd + ratio * sinc * cd, -1, 1))
+    ra = ra0[:, None] + np.arctan2(xi * sinc, rho * cd * cosc - eta * sd * sinc)
+    pix = healpix_nest_level12(np.degrees(ra).ravel(), np.degrees(dec).ravel()).reshape(dec.shape)
+    rows = np.repeat(np.arange(len(ra0)), pix.shape[1])
+    pairs = np.unique(np.stack([rows, pix.ravel()], axis=1), axis=0)
+    return pairs[:, 0], pairs[:, 1]
+
+
+def _expand_by_source_id_ranges(batch_table, radius_deg):
+    """One row per (target, HEALPix level-12 pixel touched by its widened cone),
+    with the source_id range [id_lo, id_hi] of that pixel. The disc is sampled
+    one grid step beyond radius + margin, so the margin is a lower bound."""
+    step = 8.0
+    rows, pix = cone_pixels_level12(
+        np.asarray(batch_table["ra_target"], float),
+        np.asarray(batch_table["dec_target"], float),
+        radius_deg * 3600.0 + SOURCE_ID_MARGIN_ARCSEC + step, step_arcsec=step)
+    out = batch_table[rows]
+    out["id_lo"] = pix << 35
+    out["id_hi"] = ((pix + 1) << 35) - 1
+    return out
+
+
 def _worker_esa(batch_table, radius_deg, gaia_select, gaia_table, joins=""):
     """Asynchronous ESA query for one batch."""
+    distance = """DISTANCE(
+            POINT('ICRS', u.ra_target, u.dec_target),
+            POINT('ICRS', g.ra, g.dec)
+        ) * 3600.0 AS dist_arcsec"""
+    # The Gaia position is the POINT and the uploaded target the CIRCLE.
+    cone = f"""1 = CONTAINS(
+        POINT('ICRS', g.ra, g.dec),
+        CIRCLE('ICRS', u.ra_target, u.dec_target, {radius_deg})
+    )"""
+    if ESA_SOURCE_ID_RANGE_JOIN:
+        batch_table = _expand_by_source_id_ranges(batch_table, radius_deg)
+        on = f"g.source_id BETWEEN u.id_lo AND u.id_hi AND {cone}"
+    else:
+        on = cone
     adql_query = f"""
     SELECT
         u.upload_id, u.wds_id, u.component, u.wds_mag, u.gal_b,
         {gaia_select},
-        DISTANCE(
-            POINT('ICRS', u.ra_target, u.dec_target),
-            POINT('ICRS', g.ra, g.dec)
-        ) * 3600.0 AS dist_arcsec
+        {distance}
     FROM TAP_UPLOAD.my_table AS u
     JOIN {gaia_table} AS g
-    ON 1 = CONTAINS(
-        POINT('ICRS', u.ra_target, u.dec_target),
-        CIRCLE('ICRS', g.ra, g.dec, {radius_deg})
-    )
+    ON {on}
     {joins}
     """
-    job = Gaia.launch_job_async(
-        query=adql_query,
-        upload_resource=batch_table,
-        upload_table_name="my_table"
-    )
-    return job.get_results()
+    return _esa_async(adql_query, batch_table)
+
+
+class _ThreadAwareStdout:
+    """sys.stdout wrapper that drops output from threads inside _quiet_stdout().
+    contextlib.redirect_stdout replaces sys.stdout for the whole process, so
+    with several worker threads it swallows the other threads' messages (and
+    can leave stdout redirected for good)."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._local = threading.local()
+
+    def quiet(self):
+        return getattr(self._local, "depth", 0) > 0
+
+    def write(self, text):
+        return len(text) if self.quiet() else self._stream.write(text)
+
+    def flush(self):
+        self._stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+@contextlib.contextmanager
+def _quiet_stdout():
+    """Silence prints of the current thread only (astroquery prints whole HTML
+    error pages when a poll fails)."""
+    if not isinstance(sys.stdout, _ThreadAwareStdout):
+        sys.stdout = _ThreadAwareStdout(sys.stdout)
+    local = sys.stdout._local
+    local.depth = getattr(local, "depth", 0) + 1
+    try:
+        yield
+    finally:
+        local.depth -= 1
+
+
+def _esa_async(adql, upload_table):
+    """Run one asynchronous ESA job with an uploaded table.
+
+    The job is submitted once and then polled. An error while polling (the
+    archive often answers 500 under load while the job keeps running on the
+    server) does not resubmit the query: the same job is polled again. Only a
+    job that ends in ERROR or ABORTED, or that exceeds ESA_JOB_MAX_WAIT_S,
+    counts as a failure (and is retried by _with_retries with a new job).
+    With ESA_DELETE_JOBS the job is deleted from the archive at the end;
+    otherwise it stays listed in the account. A job given up on is aborted.
+    """
+    try:
+        job = Gaia.launch_job_async(query=adql, upload_resource=upload_table,
+                                    upload_table_name="my_table", background=True)
+    except Exception as exc:
+        if not _is_auth_error(exc):
+            raise
+        esa_relogin()
+        job = Gaia.launch_job_async(query=adql, upload_resource=upload_table,
+                                    upload_table_name="my_table", background=True)
+    t0 = time.time()
+    last_note = 0.0
+    finished = False
+    try:
+        while True:
+            try:
+                # astroquery prints the whole HTML error page on a failed poll.
+                with _quiet_stdout():
+                    phase = str(job.get_phase(update=True)).upper()
+            except Exception as exc:
+                phase = None
+                if _is_auth_error(exc):
+                    esa_relogin()
+                if time.time() - last_note > 600:
+                    print(f"    (job {job.jobid}: poll failed, still waiting: {_short_error(exc, 150)})")
+                    last_note = time.time()
+            if phase == "COMPLETED":
+                finished = True
+                return _esa_download(job)
+            if phase in ("ERROR", "ABORTED"):
+                finished = True
+                raise RuntimeError(f"ESA job {job.jobid} ended in phase {phase}")
+            if time.time() - t0 > ESA_JOB_MAX_WAIT_S:
+                raise TimeoutError(f"ESA job {job.jobid} not finished after {ESA_JOB_MAX_WAIT_S} s "
+                                   f"(last phase {phase})")
+            time.sleep(ESA_POLL_INTERVAL_S)
+    finally:
+        try:
+            with _quiet_stdout():
+                if ESA_DELETE_JOBS:
+                    Gaia.remove_jobs([job.jobid])     # also stops a job still running
+                elif not finished:
+                    # UWS allows ABORT only for PENDING jobs; a job already
+                    # EXECUTING is left to the archive's own time limit.
+                    if str(job.get_phase(update=True)).upper() == "PENDING":
+                        job.abort()
+        except Exception as exc:
+            print(f"Warning: could not delete/abort ESA job {getattr(job, 'jobid', '?')}: "
+                  f"{_short_error(exc, 150)}")
+
+
+def _esa_download(job, attempts=ESA_DOWNLOAD_ATTEMPTS, wait_s=ESA_DOWNLOAD_WAIT_S):
+    """Download the results of a COMPLETED job, retrying transient errors."""
+    for k in range(1, attempts + 1):
+        try:
+            with _quiet_stdout():
+                return job.get_results()
+        except Exception as exc:
+            if k == attempts:
+                raise
+            if _is_auth_error(exc):
+                esa_relogin()
+            print(f"    (job {job.jobid}: download failed, retrying: {_short_error(exc, 150)})")
+            time.sleep(wait_s)
+
+
+def _batch_bounds(n, max_size):
+    """Split n rows into consecutive batches of at most max_size rows, in a
+    number of batches that is a multiple of MAX_TAP_THREADS (so that every round
+    of parallel queries is full) and of nearly equal size. E.g. 260 000 rows with
+    max_size 50 000 and 5 threads: 10 batches of 26 000 (two full rounds) instead
+    of 6 batches of 50 000 (a full round plus one batch alone). Returns a list of
+    (start, stop) pairs in order."""
+    if n <= 0:
+        return []
+    if not BALANCE_BATCHES:
+        return [(i, min(i + max_size, n)) for i in range(0, n, max_size)]
+    rounds = int(np.ceil(n / (MAX_TAP_THREADS * max_size)))
+    n_batches = min(n, rounds * MAX_TAP_THREADS)
+    size = int(np.ceil(n / n_batches))
+    return [(i, min(i + size, n)) for i in range(0, n, size)]
 
 
 def _run_batches(label, upload_table, batch_size, worker):
-    """Run all batches in parallel. The batches are stacked in batch order, not
-    in order of completion, so that row_id is the same in every run."""
-    n_batches = int(np.ceil(len(upload_table) / batch_size))
+    """Run all batches in parallel (see _batch_bounds; batch_size is the largest
+    batch). The batches are stacked in batch order, not in order of completion,
+    so that row_id is the same in every run whatever the batch boundaries."""
+    bounds = _batch_bounds(len(upload_table), batch_size)
+    n_batches = len(bounds)
     results = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_TAP_THREADS) as executor:
         futures = {}
-        for i in range(0, len(upload_table), batch_size):
-            batch_table = upload_table[i:i + batch_size]
-            batch_num = (i // batch_size) + 1
+        for batch_num, (i, j) in enumerate(bounds, start=1):
+            batch_table = upload_table[i:j]
             query_fn = (lambda bt=batch_table: worker(bt))
             futures[executor.submit(_with_retries, label, batch_num, n_batches, query_fn)] = batch_num
         for future in concurrent.futures.as_completed(futures):
@@ -650,8 +1069,89 @@ def _run_batches(label, upload_table, batch_size, worker):
     return stacked_table
 
 
+def read_env_file(path=ENV_FILE):
+    """Read KEY=VALUE lines from a .env file. Blank lines and lines starting with
+    '#' are ignored, and matching quotes around a value are removed. Returns an
+    empty dictionary if the file does not exist."""
+    values = {}
+    if not os.path.isfile(path):
+        return values
+    with open(path, encoding="utf-8-sig") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            if key.startswith("export "):
+                key = key[len("export "):].strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            values[key] = value
+    return values
+
+
+def _is_auth_error(exc):
+    """True for an HTTP 401 (the archive session expired or was dropped)."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status == 401 or "401" in str(exc).split(":")[0] or str(exc).strip() == "401"
+
+
+def esa_relogin():
+    """Log in again after a 401: the archive drops sessions when it restarts or
+    is overloaded, and every later request of the run would fail. At most one
+    new login per ESA_RELOGIN_MIN_INTERVAL_S, shared by all worker threads."""
+    global _ESA_LOGGED_IN, _ESA_LAST_RELOGIN
+    with _ESA_LOGIN_LOCK:
+        if time.time() - _ESA_LAST_RELOGIN < ESA_RELOGIN_MIN_INTERVAL_S:
+            return
+        _ESA_LAST_RELOGIN = time.time()
+        _ESA_LOGGED_IN = False
+    print("ESA session rejected (401): logging in again.")
+    esa_login()
+
+
+def esa_login():
+    """Log in to the ESA Gaia archive once per run, with the credentials of the
+    .env file (ENV_FILE) or of the environment. Does nothing if ESA_LOGIN is
+    False, apart from a warning about the anonymous limits."""
+    global _ESA_LOGGED_IN
+    if _ESA_LOGGED_IN:
+        return
+    if not ESA_LOGIN:
+        print("Warning: querying the ESA Gaia archive anonymously (ESA_LOGIN = False); "
+              "the anonymous limits may truncate the batches.")
+        _ESA_LOGGED_IN = True
+        return
+    env = read_env_file()
+    user = os.environ.get("GAIA_USER") or env.get("GAIA_USER")
+    password = os.environ.get("GAIA_PASSWORD") or env.get("GAIA_PASSWORD")
+    if not (user and password):
+        raise RuntimeError(
+            "The ESA backend requires a Gaia archive account: add GAIA_USER and "
+            f"GAIA_PASSWORD to {ENV_FILE}."
+        )
+    # Log in to the TAP server only. Gaia.login() also logs in to the archive's
+    # data server (DataLink downloads), which this script never uses, and a
+    # failure there would stop the run. Connection errors are retried.
+    for attempt in range(1, TAP_MAX_ATTEMPTS + 1):
+        try:
+            TapPlus.login(Gaia, user=user, password=password)
+            break
+        except Exception as exc:
+            if attempt == TAP_MAX_ATTEMPTS:
+                raise
+            print(f"ESA login failed ({type(exc).__name__}: {exc}); "
+                  f"retrying in {TAP_RETRY_WAIT_S} s ({attempt}/{TAP_MAX_ATTEMPTS - 1})")
+            time.sleep(TAP_RETRY_WAIT_S)
+    _ESA_LOGGED_IN = True
+    print(f"Logged in to the ESA Gaia archive as {user}.")
+
+
 def query_gaia_batches_esa(wds_df, is_displaced=False, model_sample=False):
-    """Multithreaded ESA Gaia Archive Query."""
+    """Multithreaded ESA Gaia Archive Query (logs in first; see ESA_LOGIN)."""
+    esa_login()
     df_upload = wds_df[
         ["upload_id", "wds_id", "component", "ra_j2016", "dec_j2016", "wds_mag", "gal_b"]
     ].copy()
@@ -688,7 +1188,7 @@ def query_gaia_batches_esa(wds_df, is_displaced=False, model_sample=False):
 
     gaia_table = GAIA["esa_table"]
     gaia_select = GAIA["full_select"] if full_gaia_columns else GAIA["model_select"]
-    joins = GAIA["full_joins"] if full_gaia_columns else GAIA["model_joins"]
+    joins = (GAIA["full_joins"] if full_gaia_columns else GAIA["model_joins"]) + " " + GAIA["where"]
 
     print(f"Gaia {GAIA_RELEASE.upper()}: {gaia_table}")
     if not full_gaia_columns:
@@ -764,7 +1264,7 @@ def query_gaia_batches_ari(wds_df, is_displaced=False, model_sample=False):
     
     gaia_table = GAIA["ari_table"] if full_gaia_columns else GAIA["ari_model_table"]
     gaia_select = GAIA["full_select"] if full_gaia_columns else GAIA["model_select"]
-    joins = GAIA["full_joins"] if full_gaia_columns else GAIA["model_joins"]
+    joins = (GAIA["full_joins"] if full_gaia_columns else GAIA["model_joins"]) + " " + GAIA["where"]
 
     print(f"\n--- Starting Parallel Gaia TAP Queries from ARI Heidelberg: {mode_str} ---")
     print(f"Gaia {GAIA_RELEASE.upper()}; ARI table: {gaia_table}; TAP_UPLOAD batch size: {batch_size}; "
@@ -803,7 +1303,6 @@ def query_gaia_selected_backend(wds_df, backend, is_displaced=False, model_sampl
 # -----------------------------------------------------------------------------
 # On-disk cache for Gaia queries
 # -----------------------------------------------------------------------------
-CACHE_DIR = "./cache"
 
 
 def _file_fingerprint(path, n_chars=12):
@@ -816,14 +1315,11 @@ def _file_fingerprint(path, n_chars=12):
     return digest.hexdigest()[:n_chars]
 
 
-DR3_MAP_BATCH_SIZE = 50000
-
-
 def _launch_upload_query(backend, adql, upload_table):
     """Asynchronous query with an uploaded table on the selected backend."""
     if backend == "esa":
-        job = Gaia.launch_job_async(query=adql, upload_resource=upload_table,
-                                    upload_table_name="my_table")
+        esa_login()
+        return _esa_async(adql, upload_table)
     else:
         tap = TapPlus(url=ARI_TAP_URL)
         job = tap.launch_job_async(query=adql, upload_resource=upload_table,
@@ -831,12 +1327,72 @@ def _launch_upload_query(backend, adql, upload_table):
     return job.get_results()
 
 
+def _dr3_cone_fallback(final_df, backend, mapped_ids, used_dr3):
+    """Closest gaiadr3.gaia_source source within DR3_POSITION_MATCH_MAS of the
+    DR4 position propagated to J2016.0, for the assigned sources not in
+    mapped_ids. DR3 sources in used_dr3 are excluded, and each DR3 source is
+    given to one DR4 source only (the closest). Same source_id-range join as
+    the cone searches (DR3 and DR4 identifiers share the HEALPix encoding)."""
+    cols = {"source_id": "assigned_source_id", "ra": "assigned_ra", "dec": "assigned_dec",
+            "pmra": "assigned_pmra", "pmdec": "assigned_pmdec", "g4": "assigned_phot_g_mean_mag"}
+    if not all(c in final_df.columns for c in cols.values()):
+        print("  [DR3 cone] assigned position columns missing; skipped.")
+        return pd.DataFrame()
+    pos = pd.DataFrame({k: pd.to_numeric(final_df[c], errors="coerce") for k, c in cols.items()
+                        if k != "source_id"})
+    pos["source_id"] = pd.to_numeric(final_df[cols["source_id"]], errors="coerce").astype("Int64")
+    pos = pos.dropna(subset=["source_id", "ra", "dec"]).drop_duplicates("source_id")
+    pos = pos[~pos["source_id"].astype("int64").isin(mapped_ids)]
+    if not len(pos):
+        return pd.DataFrame()
+    dt = 2016.0 - 2017.5
+    dec16 = pos["dec"] + pos["pmdec"].fillna(0.0) * dt / 3.6e6
+    ra16 = pos["ra"] + pos["pmra"].fillna(0.0) * dt / 3.6e6 / np.cos(np.radians(pos["dec"]))
+    radius_deg = DR3_POSITION_MATCH_MAS / 3.6e6
+    adql = f"""
+    SELECT u.source_id, g.source_id AS dr3_source_id, g.phot_g_mean_mag AS dr3_g,
+           DISTANCE(POINT('ICRS', u.ra_target, u.dec_target), POINT('ICRS', g.ra, g.dec))
+               * 3600000.0 AS angular_distance
+    FROM TAP_UPLOAD.my_table AS u
+    JOIN gaiadr3.gaia_source AS g
+    ON g.source_id BETWEEN u.id_lo AND u.id_hi
+       AND 1 = CONTAINS(POINT('ICRS', g.ra, g.dec), CIRCLE('ICRS', u.ra_target, u.dec_target, {radius_deg}))
+    """
+    src = pos["source_id"].astype("int64").to_numpy()
+    print(f"  [DR3 cone] {len(src)} sources without a DR3 match in {GAIA['dr3_neighbourhood']}; "
+          f"cone search of {DR3_POSITION_MATCH_MAS:g} mas in gaiadr3.gaia_source...")
+    uploads = []
+    for i, j in _batch_bounds(len(src), DR3_CONE_BATCH_SIZE):
+        sl = slice(i, j)
+        t = Table({"source_id": src[sl], "ra_target": ra16.to_numpy()[sl], "dec_target": dec16.to_numpy()[sl]})
+        uploads.append(_expand_by_source_id_ranges(t, radius_deg))
+    c = _parallel_upload("DR3 cone", uploads, backend, adql)
+    if not len(c):
+        return pd.DataFrame()
+    c["source_id"] = c["source_id"].astype("int64")
+    c["dr3_source_id"] = c["dr3_source_id"].astype("int64")
+    c = c.drop_duplicates(["source_id", "dr3_source_id"])     # a target can appear in several pixels
+    g4 = pos.set_index(pos["source_id"].astype("int64"))["g4"]
+    c["magnitude_difference"] = c["source_id"].map(g4).to_numpy(float) - pd.to_numeric(c["dr3_g"], errors="coerce")
+    c = c[~c["dr3_source_id"].isin(used_dr3)]
+    c = c.sort_values("angular_distance").drop_duplicates("source_id").drop_duplicates("dr3_source_id")
+    return c[["source_id", "dr3_source_id", "angular_distance", "magnitude_difference"]]
+
+
 def attach_dr3_source_ids(final_df, backend):
     """DR4 only: add the DR3 source_id of every Gaia source in the catalog,
-    using dr3_neighbourhood (rows with probable_match true; if several, the
-    closest one). New columns: <prefix>_dr3_source_id for the assigned, best,
-    shared and effective sources. They link the catalog to El-Badry et al.
-    (2021) and to the USNO associations, which use DR3 identifiers."""
+    using dr3_neighbourhood. New columns, for the assigned, best, shared and
+    effective sources:
+      <prefix>_dr3_source_id   DR3 identifier ('' if none)
+      <prefix>_dr3_match       'probable' (probable_match true; if several, the
+                               closest), 'position' (closest dr3_neighbourhood
+                               row within DR3_POSITION_MATCH_MAS), 'cone' (cone
+                               search in gaiadr3.gaia_source, see
+                               DR3_MAP_CONE_FALLBACK) or ''
+      <prefix>_dr3_dist_mas    angular distance to that DR3 source
+      <prefix>_dr3_dmag        G(DR4) - G(DR3) for that DR3 source
+    They link the catalog to El-Badry et al. (2021) and to the USNO
+    associations, which use DR3 identifiers."""
     table_name = GAIA["dr3_neighbourhood"]
     if not table_name:
         return final_df
@@ -848,30 +1404,340 @@ def attach_dr3_source_ids(final_df, backend):
     ids = np.sort(ids)
     print(f"\nMapping {len(ids)} Gaia {GAIA_RELEASE.upper()} sources to DR3 via {table_name}...")
     adql = f"""
-    SELECT u.source_id, n.dr3_source_id, n.angular_distance, n.probable_match
+    SELECT u.source_id, n.dr3_source_id, n.angular_distance, n.magnitude_difference,
+           n.probable_match
     FROM TAP_UPLOAD.my_table AS u
     JOIN {table_name} AS n ON n.source_id = u.source_id
     """
-    n_batches = int(np.ceil(len(ids) / DR3_MAP_BATCH_SIZE))
-    parts = []
-    for k in range(n_batches):
-        chunk = ids[k * DR3_MAP_BATCH_SIZE:(k + 1) * DR3_MAP_BATCH_SIZE]
-        upload = Table({"source_id": chunk})
-        res = _with_retries("DR3 map", k + 1, n_batches,
-                            lambda up=upload: _launch_upload_query(backend, adql, up))
-        parts.append(res.to_pandas())
-    m = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(
-        columns=["source_id", "dr3_source_id", "angular_distance", "probable_match"])
+    cols = ["source_id", "dr3_source_id", "angular_distance", "magnitude_difference", "probable_match"]
+    m = _upload_lookup(ids, backend, "DR3 map", adql)
+    if not len(m):
+        m = pd.DataFrame(columns=cols)
+    m["source_id"] = m["source_id"].astype("int64")
+    m["dr3_source_id"] = m["dr3_source_id"].astype("int64")
+    m["angular_distance"] = pd.to_numeric(m["angular_distance"], errors="coerce")
+    m["magnitude_difference"] = pd.to_numeric(m["magnitude_difference"], errors="coerce")
     m["probable_match"] = m["probable_match"].astype(str).str.strip().str.lower().isin(["true", "1", "t"])
-    m = m[m["probable_match"]].sort_values(["source_id", "angular_distance"])
-    n_multiple = int(m.duplicated("source_id").sum())
-    best = m.drop_duplicates("source_id").set_index("source_id")["dr3_source_id"]
+    m = m.sort_values(["source_id", "angular_distance"])
+
+    prob = m[m["probable_match"]]
+    n_multiple = int(prob.duplicated("source_id").sum())
+    best = prob.drop_duplicates("source_id").assign(rule="probable")
+    if DR3_MAP_POSITION_FALLBACK:
+        # Closest neighbour within the radius of the sources without a probable
+        # match; then one DR4 source per DR3 source (probable matches first,
+        # then the closest fallback).
+        rest = m[~m["source_id"].isin(best["source_id"])
+                 & (m["angular_distance"] < DR3_POSITION_MATCH_MAS)].drop_duplicates("source_id")
+        rest = rest[~rest["dr3_source_id"].isin(best["dr3_source_id"])]
+        rest = rest.sort_values("angular_distance").drop_duplicates("dr3_source_id")
+        best = pd.concat([best, rest.assign(rule="position")], ignore_index=True)
+    if DR3_MAP_CONE_FALLBACK:
+        cone = _dr3_cone_fallback(final_df, backend, set(best["source_id"].astype("int64")),
+                                  set(best["dr3_source_id"].astype("int64")))
+        if len(cone):
+            best = pd.concat([best, cone.assign(rule="cone")], ignore_index=True)
+    # Python-int lookup: Series.map would pass the 19-digit identifiers through
+    # float64 when the column has missing values, and round them.
+    lookup = {int(r.source_id): (int(r.dr3_source_id), r.rule, r.angular_distance, r.magnitude_difference)
+              for r in best.itertuples(index=False)}
     for p in prefixes:
         src = pd.to_numeric(final_df[f"{p}_source_id"], errors="coerce").astype("Int64")
-        final_df[f"{p}_dr3_source_id"] = src.map(best).astype("Int64")
-    n_same = int((best.index.to_numpy() == best.to_numpy()).sum())
-    print(f"  with a probable DR3 match: {len(best)} of {len(ids)}; same source_id as in DR3: {n_same}; "
+        hit = [None if v is pd.NA else lookup.get(int(v)) for v in src]
+        final_df[f"{p}_dr3_source_id"] = pd.array([h[0] if h else None for h in hit], dtype="Int64")
+        final_df[f"{p}_dr3_match"] = [h[1] if h else "" for h in hit]
+        final_df[f"{p}_dr3_dist_mas"] = [h[2] if h else np.nan for h in hit]
+        final_df[f"{p}_dr3_dmag"] = [h[3] if h else np.nan for h in hit]
+    n_prob = int((best["rule"] == "probable").sum()); n_pos = int((best["rule"] == "position").sum())
+    n_cone = int((best["rule"] == "cone").sum())
+    n_same = int((best["source_id"].to_numpy(np.int64) == best["dr3_source_id"].to_numpy(np.int64)).sum())
+    no_rows = len(ids) - int(m["source_id"].nunique())
+    print(f"  probable DR3 match: {n_prob} of {len(ids)}; positional fallback (<{DR3_POSITION_MATCH_MAS:g} mas): "
+          f"{n_pos}; cone search in gaiadr3.gaia_source: {n_cone}; without a DR3 identifier: {len(ids) - len(best)}; "
+          f"not in dr3_neighbourhood: {no_rows}; same source_id as in DR3: {n_same}; "
           f"sources with several probable matches (closest kept): {n_multiple}")
+    return final_df
+
+
+def _parallel_upload(label, uploads, backend, adql):
+    """Run an ADQL query once per uploaded table (TAP_UPLOAD.my_table), up to
+    MAX_TAP_THREADS at a time, each with retries. Results are concatenated in
+    the order of the uploads; empty results are skipped (an empty batch would
+    turn int64 ids into float)."""
+    n = len(uploads)
+    results = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_TAP_THREADS) as executor:
+        futures = {executor.submit(_with_retries, label, k + 1, n,
+                                   lambda up=up: _launch_upload_query(backend, adql, up)): k
+                   for k, up in enumerate(uploads)}
+        for future in concurrent.futures.as_completed(futures):
+            results[futures[future]] = future.result().to_pandas()
+    parts = [results[k] for k in sorted(results) if len(results[k])]
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+
+def _upload_lookup(ids, backend, label, adql):
+    """Run an ADQL query joined to TAP_UPLOAD.my_table (source_id) in batches
+    of at most DR3_MAP_BATCH_SIZE identifiers (see _batch_bounds), MAX_TAP_THREADS
+    batches at a time."""
+    ids = np.asarray(ids, dtype=np.int64)
+    uploads = [Table({"source_id": ids[i:j]}) for i, j in _batch_bounds(len(ids), DR3_MAP_BATCH_SIZE)]
+    return _parallel_upload(label, uploads, backend, adql)
+
+
+def attach_adopted_values(final_df, backend):
+    """DR4 only: for the assigned source of every component, the values of the
+    tables in GAIA["adopted_tables"], by source_id:
+      assigned_gs_<col>   gaia_source: astrometry and radial velocity as
+                          consolidated by Gaia, with astrometry_origin and
+                          radial_velocity_origin (the table each comes from:
+                          all_source_astrometry, nss_two_body_orbit,
+                          nss_acceleration_astro, ...; all_source_rvs,
+                          nss_two_body_orbit, ...), and external_apparent_grvs
+      assigned_<col>      all_source_rvs (RV-variability statistics) and ap_xp
+                          (FLAME mass and gravitational redshift)
+    Empty where the source is not in that table. summary.py adopts the
+    gaia_source values and keeps the single-star ones apart. A table whose
+    query fails is skipped with a warning (its columns are then absent)."""
+    tables = GAIA.get("adopted_tables")
+    if not tables or "assigned_source_id" not in final_df.columns:
+        return final_df
+    ids = np.sort(pd.unique(pd.to_numeric(final_df["assigned_source_id"], errors="coerce")
+                            .dropna().astype("int64")))
+    src = pd.to_numeric(final_df["assigned_source_id"], errors="coerce").astype("Int64")
+    keys = [None if v is pd.NA else int(v) for v in src]
+    print(f"\nLooking up {len(ids)} assigned sources in {', '.join(tables)}...")
+    for table, cols in tables.items():
+        short = table.split(".")[-1]
+        prefix = "gs_" if short == "gaia_source" else ""
+        sel = ", ".join(f"t.{c}" for c in cols)
+        adql = f"""
+        SELECT u.source_id AS sid, {sel}
+        FROM TAP_UPLOAD.my_table AS u
+        JOIN {table} AS t ON t.source_id = u.source_id
+        """
+        try:
+            df = _upload_lookup(ids, backend, short, adql)
+        except Exception as e:
+            print(f"  WARNING: lookup in {table} failed ({e}); its columns are not added")
+            continue
+        if len(df):
+            df["sid"] = df["sid"].astype("int64")
+            df = df.drop_duplicates("sid").set_index("sid")
+        for c in cols:
+            out = f"assigned_{prefix}{c}"
+            if out in final_df.columns:
+                out = f"assigned_{short}_{c}"
+            if c not in df.columns:
+                final_df[out] = np.nan
+                continue
+            look = {int(k): v for k, v in df[c].items()}
+            final_df[out] = [look.get(k) if k is not None else None for k in keys]
+        print(f"  {short}: {len(df)} of {len(ids)} sources")
+    return recover_nss_astrometry(final_df, backend)
+
+
+NSS_RECOVERED_COLS = ("parallax", "parallax_error", "pmra", "pmra_error", "pmdec", "pmdec_error")
+
+
+def _exact_ids(values):
+    """source_id as Python int (or None), exact also when read as text."""
+    out = []
+    for v in values:
+        if v is None or v is pd.NA or (isinstance(v, float) and np.isnan(v)):
+            out.append(None)
+            continue
+        try:
+            out.append(int(Decimal(str(v).strip())))
+        except (InvalidOperation, ValueError):
+            out.append(None)
+    return out
+
+
+def recover_nss_astrometry(final_df, backend):
+    """DR4 known issue (2 Dec 2026): gaia_source leaves parallax and proper
+    motion empty for the sources whose astrometry comes from a JerkColour,
+    OrbitalPoorlyConstrained or AstroSpectroSB2 solution. For the assigned
+    sources with such an astrometry_origin and no gaia_source parallax, fill
+    assigned_gs_<parallax, pmra, pmdec and their errors> from the NSS table
+    of that solution type, as the known issue recommends, and mark them in
+    assigned_gs_astrometry_recovered. A source with more than one solution of
+    those types is left empty (ambiguous) and reported."""
+    spec = GAIA.get("nss_missing_astrometry")
+    if (not spec or "assigned_gs_astrometry_origin" not in final_df.columns
+            or "assigned_gs_parallax" not in final_df.columns):
+        return final_df
+    origin = final_df["assigned_gs_astrometry_origin"].fillna("").astype(str).str.strip()
+    plx = pd.to_numeric(final_df["assigned_gs_parallax"], errors="coerce")
+    keys = _exact_ids(final_df["assigned_source_id"])
+    final_df["assigned_gs_astrometry_recovered"] = False
+    for c in NSS_RECOVERED_COLS:
+        final_df[f"assigned_gs_{c}"] = final_df[f"assigned_gs_{c}"].astype(object)
+    print("\nRecovering the NSS astrometry missing from gaia_source (DR4 known issue)...")
+    for name, (table, types) in spec.items():
+        rows = np.flatnonzero(((origin == name) & plx.isna()).to_numpy())
+        ids = np.array(sorted({keys[i] for i in rows if keys[i] is not None}), dtype=np.int64)
+        if not len(ids):
+            print(f"  {name}: no source to recover")
+            continue
+        types_sql = ", ".join(f"'{t}'" for t in types)
+        adql = f"""
+        SELECT u.source_id AS sid, t.solution_type, {", ".join(f"t.{c}" for c in NSS_RECOVERED_COLS)}
+        FROM TAP_UPLOAD.my_table AS u
+        JOIN {table} AS t ON t.source_id = u.source_id
+        WHERE t.solution_type IN ({types_sql})
+        """
+        df = _upload_lookup(ids, backend, f"{name} (missing gaia_source astrometry)", adql)
+        missing = np.setdiff1d(ids, df["sid"].astype("int64").to_numpy() if len(df) else [])
+        if len(missing):
+            try:
+                df_s = _upload_lookup(missing, backend, f"{name}_supp (missing gaia_source astrometry)",
+                                      adql.replace(f"JOIN {table} AS t", f"JOIN {table}_supp AS t"))
+                df = pd.concat([df, df_s], ignore_index=True) if len(df_s) else df
+            except Exception as e:
+                print(f"  WARNING: lookup in {table}_supp failed ({e})")
+        found = {}
+        if len(df):
+            df["sid"] = df["sid"].astype("int64")
+            dup = df["sid"].duplicated(keep=False)
+            if dup.any():
+                print(f"  WARNING: {df.loc[dup, 'sid'].nunique()} sources with several {'/'.join(types)} "
+                      f"solutions in {table}; left without astrometry")
+            found = {int(r["sid"]): r for _, r in df[~dup].iterrows()}
+        n_rec = 0
+        for i in rows:
+            r = found.get(keys[i])
+            if r is None:
+                continue
+            for c in NSS_RECOVERED_COLS:
+                v = pd.to_numeric(r.get(c), errors="coerce")
+                final_df.iat[i, final_df.columns.get_loc(f"assigned_gs_{c}")] = None if pd.isna(v) else float(v)
+            final_df.iat[i, final_df.columns.get_loc("assigned_gs_astrometry_recovered")] = True
+            n_rec += 1
+        print(f"  {name}: {len(ids)} sources ({len(rows)} records) without gaia_source astrometry; "
+              f"recovered for {len(found)} sources ({n_rec} records)")
+    return final_df
+
+
+def attach_nss_links(final_df, backend):
+    """DR4 only: link every Gaia source of the catalog to the DR4 non-single-star
+    products, by source_id:
+      <prefix>_nss_n_pairs            number_of_pairs in nss_multiplicity (0 if absent)
+      <prefix>_resolved_partners      ';'-separated partners in nss_resolved_pair
+      <prefix>_resolved_solution      solution_type of each of those pairs (same order)
+      <prefix>_optical_partners       ';'-separated partners in optical_pair
+      <prefix>_nss_solution_types     ';'-separated solution_type of the source's own
+                                      NSS solutions (two-body orbits, multiple orbits,
+                                      accelerations, non-linear spectroscopic, VIM),
+                                      e.g. 'Orbital', 'SB1', 'EclipsingBinary',
+                                      'Acceleration7'; '' if none
+      <prefix>_nss_period_days        shortest orbital period among those solutions
+    for the assigned, shared and effective sources. summary.py uses them to tell
+    whether the two sources of a WDS pair form a Gaia resolved or optical pair.
+    The non_single_star flag only says that a source is in some resolved pair
+    (bit 3); these columns say with which source."""
+    tables = {k: GAIA.get(k) for k in ("nss_resolved_pair", "optical_pair", "nss_multiplicity",
+                                         "nss_solution_tables")}
+    if not all(tables.values()):
+        return final_df
+    prefixes = [c[:-len("_source_id")] for c in ("assigned_source_id", "shared_source_id",
+                                                 "effective_source_id") if c in final_df.columns]
+    ids = pd.unique(pd.concat([pd.to_numeric(final_df[f"{p}_source_id"], errors="coerce")
+                               for p in prefixes]).dropna().astype("int64"))
+    ids = np.sort(ids)
+    print(f"\nLinking {len(ids)} Gaia sources to the DR4 non-single-star tables...")
+
+    def run(label, adql):
+        return _upload_lookup(ids, backend, label, adql)
+
+    partners = {}      # source_id -> list of (partner, solution_type)
+    for side, other in (("source_id", "source_id_secondary"), ("source_id_secondary", "source_id")):
+        df = run(f"resolved pairs ({side})", f"""
+        SELECT u.source_id AS sid, r.{other} AS partner, r.solution_type
+        FROM TAP_UPLOAD.my_table AS u
+        JOIN {tables['nss_resolved_pair']} AS r ON r.{side} = u.source_id
+        """)
+        for sid, partner, sol in zip(df.get("sid", []), df.get("partner", []), df.get("solution_type", [])):
+            partners.setdefault(int(sid), []).append((int(partner), str(sol).strip()))
+    supp_table = GAIA.get("nss_resolved_pair_supp")
+    if supp_table:
+        n_new = n_changed = 0
+        for side, other in (("source_id", "source_id_secondary"), ("source_id_secondary", "source_id")):
+            try:
+                df = run(f"supplementary resolved pairs ({side})", f"""
+                SELECT u.source_id AS sid, r.{other} AS partner, r.solution_type
+                FROM TAP_UPLOAD.my_table AS u
+                JOIN {supp_table} AS r ON r.{side} = u.source_id
+                """)
+            except Exception as e:
+                print(f"  WARNING: lookup in {supp_table} failed ({e}); supplementary resolved pairs not used")
+                break
+            for sid, partner, sol in zip(df.get("sid", []), df.get("partner", []), df.get("solution_type", [])):
+                lst = partners.setdefault(int(sid), [])
+                old = [i for i, (pp, _) in enumerate(lst) if pp == int(partner)]
+                if old:
+                    n_changed += lst[old[0]][1] != str(sol).strip()
+                    lst[old[0]] = (int(partner), str(sol).strip())
+                else:
+                    lst.append((int(partner), str(sol).strip()))
+                    n_new += 1
+        print(f"  {supp_table}: {n_new} new pair links, {n_changed} with a different solution type")
+    optical = {}
+    for side, other in (("source_id", "source_id_secondary"), ("source_id_secondary", "source_id")):
+        df = run(f"optical pairs ({side})", f"""
+        SELECT u.source_id AS sid, o.{other} AS partner
+        FROM TAP_UPLOAD.my_table AS u
+        JOIN {tables['optical_pair']} AS o ON o.{side} = u.source_id
+        """)
+        for sid, partner in zip(df.get("sid", []), df.get("partner", [])):
+            optical.setdefault(int(sid), []).append(int(partner))
+    df = run("nss_multiplicity", f"""
+    SELECT u.source_id AS sid, m.number_of_pairs
+    FROM TAP_UPLOAD.my_table AS u
+    JOIN {tables['nss_multiplicity']} AS m ON m.source_id = u.source_id
+    """)
+    n_pairs = {int(a): int(b) for a, b in zip(df.get("sid", []), df.get("number_of_pairs", []))}
+
+    sol_types, periods = {}, {}
+    for table, extra in tables["nss_solution_tables"].items():
+        cols = ", ".join(["t.solution_type"] + [f"t.{c}" for c in extra])
+        try:
+            df = run(table.split(".")[-1], f"""
+            SELECT u.source_id AS sid, {cols}
+            FROM TAP_UPLOAD.my_table AS u
+            JOIN {table} AS t ON t.source_id = u.source_id
+            """)
+        except Exception as e:
+            if not table.endswith("_supp"):
+                raise
+            print(f"  WARNING: lookup in {table} failed ({e}); its solutions are not listed")
+            continue
+        for _, r in df.iterrows():
+            sid = int(r["sid"])
+            st = str(r["solution_type"]).strip()
+            if st and st not in sol_types.setdefault(sid, []):
+                sol_types[sid].append(st)
+            for c in extra:
+                v = pd.to_numeric(r.get(c), errors="coerce")
+                if pd.notna(v) and v > 0:
+                    periods[sid] = min(periods.get(sid, np.inf), float(v))
+
+    for p in prefixes:
+        src = pd.to_numeric(final_df[f"{p}_source_id"], errors="coerce").astype("Int64")
+        keys = [None if v is pd.NA else int(v) for v in src]
+        final_df[f"{p}_nss_n_pairs"] = pd.array([None if k is None else n_pairs.get(k, 0) for k in keys],
+                                                dtype="Int64")
+        final_df[f"{p}_resolved_partners"] = [";".join(str(a) for a, _ in partners.get(k, [])) if k else ""
+                                              for k in keys]
+        final_df[f"{p}_resolved_solution"] = [";".join(b for _, b in partners.get(k, [])) if k else ""
+                                              for k in keys]
+        final_df[f"{p}_optical_partners"] = [";".join(str(a) for a in optical.get(k, [])) if k else ""
+                                             for k in keys]
+        final_df[f"{p}_nss_solution_types"] = [";".join(sol_types.get(k, [])) if k else "" for k in keys]
+        final_df[f"{p}_nss_period_days"] = [periods.get(k, np.nan) if k else np.nan for k in keys]
+    print(f"  in nss_resolved_pair: {len(partners)}; in optical_pair: {len(optical)}; "
+          f"in nss_multiplicity: {len(n_pairs)}; with own NSS solutions: {len(sol_types)} "
+          f"(of {len(ids)} sources)")
     return final_df
 
 
@@ -879,17 +1745,19 @@ def query_gaia_cached(wds_df, backend, components_file,
                       is_displaced=False, model_sample=False):
     """On-disk cache wrapper around query_gaia_selected_backend.
 
-    Gaia DR3 is a frozen catalog: for the same WDS input file, a given query
+    A Gaia release is a frozen catalog: for the same WDS input file, a given query
     role always returns the same rows. The cache key combines the query role,
     the backend and a fingerprint of the input file.
 
     Limitation: the fingerprint covers only the input file, not this source
     code. If query parameters change (search radii, selected columns, Gaia
-    table), delete the cache/ directory manually before re-running.
+    table), bump cache_tag in GAIA_RELEASES or delete the cache files manually.
+    Nothing in this script deletes cache files.
     """
     role = ("displaced" if is_displaced else "raw") + ("_model" if model_sample else "_catalog")
     if GAIA_RELEASE != "dr3":
         role += f"_{GAIA_RELEASE}"        # DR3 cache files keep their original names
+    role += GAIA["cache_tag"] + CACHE_NAME_TAG
     fingerprint = _file_fingerprint(components_file)
     cache_path = os.path.join(CACHE_DIR, f"gaia_{role}_{backend}_{fingerprint}.vot")
 
@@ -906,10 +1774,9 @@ def query_gaia_cached(wds_df, backend, components_file,
         model_sample=model_sample,
     )
 
+    # Cache files are never deleted automatically: files with another
+    # fingerprint belong to other input files, not to stale queries.
     os.makedirs(CACHE_DIR, exist_ok=True)
-    # Remove stale entries for this role/backend (older input fingerprints).
-    for stale in glob.glob(os.path.join(CACHE_DIR, f"gaia_{role}_{backend}_*.vot")):
-        os.remove(stale)
     # binary2 preserves masked (missing) values; FITS rejects the variable-length
     # string columns returned by TAP.
     table.write(cache_path, format="votable", tabledata_format="binary2")
@@ -1483,7 +2350,6 @@ def build_bayesian_model_2d(raw_valid, disp_valid):
     }
 
 
-
 def build_bayesian_model_theta_only(raw_valid, disp_valid):
     """
     Build a 1-D Medan-style posterior model in angular separation theta.
@@ -2042,7 +2908,8 @@ def build_graph_components(scored_df):
 
         w_to_g.setdefault(w, set()).add(g)
         g_to_w.setdefault(g, set()).add(w)
-        edges_by_w.setdefault(w, []).append((g, log_odds, row_id))
+        dist = float(row.dist_arcsec) if np.isfinite(row.dist_arcsec) else 0.0
+        edges_by_w.setdefault(w, []).append((g, log_odds, row_id, dist))
 
     visited_w = set()
     visited_g = set()
@@ -2113,7 +2980,8 @@ def assignment_margins(cost, M, N, pair_to_row, row_ind, col_ind):
     # miss that kind of tie (including an all-orphan optimum).
     used_w = {r for r, _ in selected}
     used_g = {c for _, c in selected}
-    if any(r not in used_w and c not in used_g and cost[r, c] == 0.0
+    zero_utility = ASSIGNMENT_TIE_EPS * ASSIGNMENT_RADIUS_ARCSEC     # log-odds 0 plus the tie-break term
+    if any(r not in used_w and c not in used_g and 0.0 <= cost[r, c] <= zero_utility
            for r, c in pair_to_row):
         group_gap = 0.0
     return optimum, group_gap, edge_margins
@@ -2217,11 +3085,12 @@ def optimize_global_assignments(scored_df, wds_df):
 
         for w in w_nodes:
             i = w_index[w]
-            for g, log_odds, row_id in edges_by_w.get(w, ()):
+            for g, log_odds, row_id, dist in edges_by_w.get(w, ()):
                 j = g_index.get(g)
                 if j is None:
                     continue
-                cost[i, j] = -log_odds
+                # Exact ties (same posterior cell) go to the closer candidate.
+                cost[i, j] = -log_odds + ASSIGNMENT_TIE_EPS * dist
                 pair_to_row[(i, j)] = row_id
 
         row_ind, col_ind = linear_sum_assignment(cost)
@@ -2610,7 +3479,6 @@ def _check_candidate_pair_uniqueness(scored_candidates):
         )
 
 
-
 def build_argument_parser():
     parser = argparse.ArgumentParser(
         description="Empirical-Bayesian WDS component crossmatch to Gaia DR3."
@@ -2700,6 +3568,14 @@ def main(argv=None):
     disp_results = attach_non_v_flag(disp_results, wds_df)
     raw_results = attach_non_v_flag(raw_results, wds_df)
 
+    raw_model_results = apply_g_star(raw_model_results)
+    disp_results = apply_g_star(disp_results)
+    raw_results = apply_g_star(raw_results)
+
+    raw_model_results = drop_duplicate_losers(raw_model_results, "raw model")
+    disp_results = drop_duplicate_losers(disp_results, "displaced model")
+    raw_results = drop_duplicate_losers(raw_results, "catalog")
+
     if len(raw_model_results) == 0:
         raise RuntimeError("No Gaia candidates were returned by the 15-arcsec RAW model query.")
     if len(disp_results) == 0:
@@ -2740,6 +3616,14 @@ def main(argv=None):
 
     # 10c. DR4 only: DR3 source_id of each source (El-Badry et al. 2021, USNO).
     final_matches = attach_dr3_source_ids(final_matches, args.backend)
+
+    # 10d. DR4 only: links to the non-single-star tables (resolved pairs,
+    # optical pairs, multiplicity, and the sources' own NSS solutions).
+    final_matches = attach_nss_links(final_matches, args.backend)
+
+    # 10e. DR4 only: astrometry and radial velocity consolidated in gaia_source,
+    # RV-variability statistics and FLAME masses.
+    final_matches = attach_adopted_values(final_matches, args.backend)
 
     # 11. Save final output: one row per WDS component.
     final_matches.to_csv(args.output, index=False)
