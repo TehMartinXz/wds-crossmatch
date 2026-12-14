@@ -4,3 +4,4 @@
 cache/
 referencia_extended/
 __pycache__/
+.env
