@@ -1,12 +1,12 @@
 """
-WDS component-level crossmatch to Gaia DR3.
+WDS component-level crossmatch to Gaia DR3 or DR4 (GAIA_RELEASE).
 
 The calculation uses the following algorithm:
 
 1. Propagate WDS component coordinates from epoch 2000.0 to the Gaia reference
    epoch (2016.0 for DR3, 2017.5 for DR4; see GAIA_RELEASE)
    on the celestial sphere using the WDS proper-motion vector.
-2. Query Gaia DR3 for a 15-arcsec RAW sample and a 15-arcsec 2-arcmin
+2. Query Gaia for a 15-arcsec RAW sample and a 15-arcsec 2-arcmin
    displaced control sample.
 3. Construct an empirical Bayesian H1-versus-H0 association model following
    the framework and released implementation of Medan et al. (2021), with
@@ -80,8 +80,8 @@ Methodological details
 Gaia retrieval
 --------------
 Two TAP_UPLOAD backends are retained:
-- ARI Heidelberg (default production backend)
-- ESA Gaia Archive
+- ESA Gaia Archive (default, DEFAULT_GAIA_BACKEND)
+- ARI Heidelberg
 
 The 15-arcsec model queries retrieve only source_id, position and Gaia G; the
 5-arcsec catalog query retains the full Gaia source row.
@@ -132,7 +132,6 @@ import pandas as pd
 import time
 import threading
 import sys
-import io
 import contextlib
 import warnings
 import re
@@ -229,11 +228,11 @@ ESA_RELOGIN_MIN_INTERVAL_S = 60
 # is the equivalent of the DR3 gaia_source table. The photometry, the NSS flag and
 # the radial velocity are joined with their DR3 column names, so the rest of this
 # script and summary.py are unchanged. Table names may differ between TAP
-# services and should be checked for each one. The ra_j2016/dec_j2016 columns keep
-# their names for compatibility but are given at the epoch of the selected
+# services and should be checked for each one. The propagated WDS positions
+# (ra_wds_propagated, dec_wds_propagated) are at the epoch of the selected
 # release (gaia_epoch).
 # -----------------------------------------------------------------------------
-GAIA_RELEASE = "dr4"     # "dr3" or "dr4"
+GAIA_RELEASE = "dr3"     # "dr3" or "dr4"
 
 # Enable testing mode
 test = False
@@ -513,9 +512,11 @@ def parse_wds_components(components_file):
 
     # 1. Identifiers
     df["wds_id"] = df["raw"].str.slice(0, 10).str.strip()
-    discoverer_full = df["raw"].str.slice(10, 22).str.strip()
-    df["component"] = discoverer_full.str.extract(r"([A-Za-z]+)$").fillna("A")
-    df["discoverer"] = discoverer_full.str.replace(r"([A-Za-z]+)$", "", regex=True).str.strip()
+    # WDS fixed columns: discoverer 11-17, components 18-22. A blank component
+    # field is the primary, A.
+    df["discoverer"] = df["raw"].str.slice(10, 17).str.strip()
+    comp = df["raw"].str.slice(17, 22).str.strip()
+    df["component"] = comp.where(comp != "", "A")
 
     # 2. Observations & relative parameters
     df["first_obs"] = pd.to_numeric(df["raw"].str.slice(23, 27), errors="coerce")
@@ -529,11 +530,12 @@ def parse_wds_components(components_file):
     df["mag_secondary"] = pd.to_numeric(df["raw"].str.slice(63, 70), errors="coerce").fillna(1234.0)
     df["spectral_type"] = df["raw"].str.slice(70, 80).str.strip()
 
-    # 4. Proper motions
-    df["pmra_primary"] = pd.to_numeric(df["raw"].str.slice(80, 84), errors="coerce").fillna(0.0)
-    df["pmdec_primary"] = pd.to_numeric(df["raw"].str.slice(84, 88), errors="coerce").fillna(0.0)
-    df["pmra_secondary"] = pd.to_numeric(df["raw"].str.slice(89, 93), errors="coerce").fillna(0.0)
-    df["pmdec_secondary"] = pd.to_numeric(df["raw"].str.slice(93, 97), errors="coerce").fillna(0.0)
+    # 4. Proper motions. Blank fields stay NaN (unknown); a printed +000+000
+    # is a measured value and is kept as zero.
+    df["pmra_primary"] = pd.to_numeric(df["raw"].str.slice(80, 84), errors="coerce")
+    df["pmdec_primary"] = pd.to_numeric(df["raw"].str.slice(84, 88), errors="coerce")
+    df["pmra_secondary"] = pd.to_numeric(df["raw"].str.slice(89, 93), errors="coerce")
+    df["pmdec_secondary"] = pd.to_numeric(df["raw"].str.slice(93, 97), errors="coerce")
 
     # 5. Notes
     df["notes"] = df["raw"].str.slice(106, 112).str.strip()
@@ -594,6 +596,17 @@ def attach_non_v_flag(table, wds_df):
     )
     upload_ids = np.asarray(table["upload_id"], dtype=np.int64)
     table["wds_mag_nonV"] = flags.reindex(upload_ids).fillna(False).to_numpy(bool)
+    return table
+
+
+def refresh_wds_labels(table, wds_df):
+    """Copy wds_id and component onto a Gaia query table through upload_id, so
+    tables read from the cache carry the labels of the current parsing."""
+    ids = np.asarray(table["upload_id"], dtype=np.int64)
+    for col in ("wds_id", "component"):
+        if col in table.colnames:
+            lab = pd.Series(wds_df[col].astype(str).to_numpy(), index=wds_df["upload_id"].to_numpy(np.int64))
+            table[col] = lab.reindex(ids).to_numpy(str)
     return table
 
 
@@ -679,26 +692,19 @@ def propagate_coordinates(wds_df):
 
     dt_years = gaia_epoch - wds_epoch
 
-    # 1. PM inheritance logic: secondary can use its own PM when present;
-    # otherwise inherit the primary PM.
+    # 1. PM inheritance logic: a secondary uses its own PM when the WDS gives
+    # one (including a printed +000+000); otherwise it inherits the primary PM.
+    # A PM that is not given at all is taken as zero for the propagation.
     is_sec = (wds_df["component_type"] == "**s").to_numpy()
-    has_sec_pm = (
-        (wds_df["pmra_secondary"] != 0) |
-        (wds_df["pmdec_secondary"] != 0)
-    ).to_numpy()
+    pri_ra = wds_df["pmra_primary"].to_numpy(float)
+    pri_de = wds_df["pmdec_primary"].to_numpy(float)
+    sec_ra = wds_df["pmra_secondary"].to_numpy(float)
+    sec_de = wds_df["pmdec_secondary"].to_numpy(float)
+    has_sec_pm = np.isfinite(sec_ra) | np.isfinite(sec_de)
     use_sec_pm = is_sec & has_sec_pm
 
-    pm_ra_cosdec = np.where(
-        use_sec_pm,
-        wds_df["pmra_secondary"],
-        wds_df["pmra_primary"]
-    ).astype(float)
-
-    pm_dec = np.where(
-        use_sec_pm,
-        wds_df["pmdec_secondary"],
-        wds_df["pmdec_primary"]
-    ).astype(float)
+    pm_ra_cosdec = np.nan_to_num(np.where(use_sec_pm, sec_ra, pri_ra))
+    pm_dec = np.nan_to_num(np.where(use_sec_pm, sec_de, pri_de))
 
     # 2. WDS 'P' note: arcsec per 100 years -> mas/yr.
     mask_p = wds_df["notes"].str.contains("P", na=False).to_numpy()
@@ -747,15 +753,15 @@ def propagate_coordinates(wds_df):
     r1 = r0 + dt_years * tangent_velocity
     r1 /= np.linalg.norm(r1, axis=1)[:, None]
 
-    ra_2016 = np.degrees(np.arctan2(r1[:, 1], r1[:, 0])) % 360.0
-    dec_2016 = np.degrees(np.arcsin(np.clip(r1[:, 2], -1.0, 1.0)))
+    ra_t = np.degrees(np.arctan2(r1[:, 1], r1[:, 0])) % 360.0
+    dec_t = np.degrees(np.arcsin(np.clip(r1[:, 2], -1.0, 1.0)))
 
-    wds_df["ra_j2016"] = ra_2016
-    wds_df["dec_j2016"] = dec_2016
+    wds_df["ra_wds_propagated"] = ra_t
+    wds_df["dec_wds_propagated"] = dec_t
 
     c_epoch = SkyCoord(
-        ra=ra_2016 * u.deg,
-        dec=dec_2016 * u.deg,
+        ra=ra_t * u.deg,
+        dec=dec_t * u.deg,
         frame="icrs"
     )
     wds_df["gal_b"] = c_epoch.galactic.b.deg
@@ -1153,10 +1159,10 @@ def query_gaia_batches_esa(wds_df, is_displaced=False, model_sample=False):
     """Multithreaded ESA Gaia Archive Query (logs in first; see ESA_LOGIN)."""
     esa_login()
     df_upload = wds_df[
-        ["upload_id", "wds_id", "component", "ra_j2016", "dec_j2016", "wds_mag", "gal_b"]
+        ["upload_id", "wds_id", "component", "ra_wds_propagated", "dec_wds_propagated", "wds_mag", "gal_b"]
     ].copy()
     df_upload.rename(
-        columns={"ra_j2016": "ra_target", "dec_j2016": "dec_target"},
+        columns={"ra_wds_propagated": "ra_target", "dec_wds_propagated": "dec_target"},
         inplace=True
     )
 
@@ -1230,10 +1236,10 @@ def _worker_ari(batch_table, radius_deg, gaia_select, gaia_table, joins=""):
 def query_gaia_batches_ari(wds_df, is_displaced=False, model_sample=False):
     """Multithreaded ARI Heidelberg Gaia TAP Query."""
     df_upload = wds_df[
-        ["upload_id", "wds_id", "component", "ra_j2016", "dec_j2016", "wds_mag", "gal_b"]
+        ["upload_id", "wds_id", "component", "ra_wds_propagated", "dec_wds_propagated", "wds_mag", "gal_b"]
     ].copy()
     df_upload.rename(
-        columns={"ra_j2016": "ra_target", "dec_j2016": "dec_target"},
+        columns={"ra_wds_propagated": "ra_target", "dec_wds_propagated": "dec_target"},
         inplace=True
     )
 
@@ -1389,6 +1395,10 @@ def attach_dr3_source_ids(final_df, backend):
                                row within DR3_POSITION_MATCH_MAS), 'cone' (cone
                                search in gaiadr3.gaia_source, see
                                DR3_MAP_CONE_FALLBACK) or ''
+    The cone search needs the DR4 position, so it covers only sources assigned
+    to some record (and therefore the shared and effective sources, which are
+    assigned to another record). A best source that is not assigned to any
+    record gets its DR3 identifier from dr3_neighbourhood only.
       <prefix>_dr3_dist_mas    angular distance to that DR3 source
       <prefix>_dr3_dmag        G(DR4) - G(DR3) for that DR3 source
     They link the catalog to El-Badry et al. (2021) and to the USNO
@@ -1741,6 +1751,26 @@ def attach_nss_links(final_df, backend):
     return final_df
 
 
+def _query_targets(wds_df, is_displaced):
+    """Upload positions of a query role: the propagated WDS positions, displaced
+    for the control sample."""
+    ra = wds_df["ra_wds_propagated"].to_numpy(float)
+    dec = wds_df["dec_wds_propagated"].to_numpy(float)
+    if is_displaced:
+        ra, dec = get_displaced_coordinates(ra, dec)
+    return np.asarray(ra, float), np.asarray(dec, float)
+
+
+def _targets_path(cache_path):
+    return cache_path[:-len(".vot")] + ".targets.npz"
+
+
+def _save_targets(cache_path, wds_df, is_displaced):
+    ra, dec = _query_targets(wds_df, is_displaced)
+    np.savez(_targets_path(cache_path), upload_id=wds_df["upload_id"].to_numpy(np.int64),
+             ra=ra, dec=dec)
+
+
 def query_gaia_cached(wds_df, backend, components_file,
                       is_displaced=False, model_sample=False):
     """On-disk cache wrapper around query_gaia_selected_backend.
@@ -1749,38 +1779,107 @@ def query_gaia_cached(wds_df, backend, components_file,
     role always returns the same rows. The cache key combines the query role,
     the backend and a fingerprint of the input file.
 
-    Limitation: the fingerprint covers only the input file, not this source
-    code. If query parameters change (search radii, selected columns, Gaia
-    table), bump cache_tag in GAIA_RELEASES or delete the cache files manually.
-    Nothing in this script deletes cache files.
+    On a cache hit, every cached row is checked: its dist_arcsec, computed by
+    the archive from the upload position, must equal the distance from the
+    current upload position to its Gaia (ra, dec) within 1 mas. Records without
+    any row are checked against the sidecar (.targets.npz) with the upload
+    position of every record, or queried again if the file has no sidecar. The
+    records that fail are queried again and their rows replaced; the result is
+    written to a new file (..._upd1.vot, _upd2, ...) with its sidecar, which
+    later runs read.
+
+    Limitation: other query parameters (search radii, selected columns, Gaia
+    table) are not checked. If they change, bump cache_tag in GAIA_RELEASES or
+    move the cache files away manually. Nothing in this script deletes or
+    overwrites cache files.
     """
+    import glob
     role = ("displaced" if is_displaced else "raw") + ("_model" if model_sample else "_catalog")
     if GAIA_RELEASE != "dr3":
         role += f"_{GAIA_RELEASE}"        # DR3 cache files keep their original names
     role += GAIA["cache_tag"] + CACHE_NAME_TAG
     fingerprint = _file_fingerprint(components_file)
-    cache_path = os.path.join(CACHE_DIR, f"gaia_{role}_{backend}_{fingerprint}.vot")
+    base = os.path.join(CACHE_DIR, f"gaia_{role}_{backend}_{fingerprint}")
+    cache_path = base + ".vot"
 
-    if os.path.exists(cache_path):
-        print(f"Cache hit: {cache_path}")
-        # VOTable is the same format the TAP service returns, so cached reads
-        # reproduce the column types of a live query exactly.
-        return Table.read(cache_path, format="votable")
+    def _version(path):
+        m = re.search(r"_upd(\d+)\.vot$", path)
+        return int(m.group(1)) if m else 0
 
-    table = query_gaia_selected_backend(
-        wds_df,
+    updates = sorted(glob.glob(glob.escape(base) + "_upd*.vot"), key=_version)
+    path = updates[-1] if updates else cache_path
+
+    if not os.path.exists(path):
+        table = query_gaia_selected_backend(
+            wds_df,
+            backend=backend,
+            is_displaced=is_displaced,
+            model_sample=model_sample,
+        )
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        # binary2 preserves masked (missing) values; FITS rejects the variable-length
+        # string columns returned by TAP.
+        table.write(cache_path, format="votable", tabledata_format="binary2")
+        _save_targets(cache_path, wds_df, is_displaced)
+        print(f"Cache saved: {cache_path}")
+        return table
+
+    print(f"Cache hit: {path}")
+    # VOTable is the same format the TAP service returns, so cached reads
+    # reproduce the column types of a live query exactly.
+    table = Table.read(path, format="votable")
+
+    ids = wds_df["upload_id"].to_numpy(np.int64)
+    ra, dec = _query_targets(wds_df, is_displaced)
+
+    # Row-level check against the distances computed by the archive.
+    pos = pd.Series(np.arange(len(ids)), index=ids)
+    k = pos.reindex(np.asarray(table["upload_id"], dtype=np.int64)).to_numpy()
+    ok_k = ~np.isnan(k)
+    k = k[ok_k].astype(int)
+    ra1, de1 = np.radians(ra[k]), np.radians(dec[k])
+    ra2 = np.radians(np.asarray(table["ra"], float)[ok_k])
+    de2 = np.radians(np.asarray(table["dec"], float)[ok_k])
+    hav = (np.sin((de2 - de1) / 2) ** 2
+           + np.cos(de1) * np.cos(de2) * np.sin((ra2 - ra1) / 2) ** 2)
+    d_now = np.degrees(2 * np.arcsin(np.sqrt(np.clip(hav, 0, 1)))) * 3600.0
+    d_cached = np.asarray(table["dist_arcsec"], float)[ok_k]
+    bad_rows = np.abs(d_now - d_cached) > 1e-3
+    moved = np.zeros(len(ids), dtype=bool)
+    moved[np.unique(k[bad_rows])] = True
+
+    # Records without rows: sidecar, if any.
+    no_rows = np.ones(len(ids), dtype=bool)
+    no_rows[np.unique(k)] = False
+    side = _targets_path(path)
+    if os.path.exists(side):
+        z = np.load(side)
+        ref = pd.DataFrame({"ra": z["ra"], "dec": z["dec"]}, index=z["upload_id"]).reindex(ids)
+        tol = 1e-9          # deg (3.6 micro-arcsec)
+        same = (np.isclose(ra, ref["ra"].to_numpy(float), rtol=0, atol=tol)
+                & np.isclose(dec, ref["dec"].to_numpy(float), rtol=0, atol=tol))
+        moved |= no_rows & ~same
+    else:
+        moved |= no_rows
+    if not moved.any():
+        return table
+
+    print(f"  {int(moved.sum())} records to query again (rows that do not match the current "
+          f"position, or records without rows that cannot be checked)...")
+    sub = query_gaia_selected_backend(
+        wds_df.loc[moved],
         backend=backend,
         is_displaced=is_displaced,
         model_sample=model_sample,
     )
-
-    # Cache files are never deleted automatically: files with another
-    # fingerprint belong to other input files, not to stale queries.
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    # binary2 preserves masked (missing) values; FITS rejects the variable-length
-    # string columns returned by TAP.
-    table.write(cache_path, format="votable", tabledata_format="binary2")
-    print(f"Cache saved: {cache_path}")
+    keep = ~np.isin(np.asarray(table["upload_id"], dtype=np.int64), ids[moved])
+    n_old = int((~keep).sum())
+    table = vstack([table[keep], sub], metadata_conflicts="silent") if len(sub) else table[keep]
+    new_path = f"{base}_upd{_version(path) + 1}.vot"
+    table.write(new_path, format="votable", tabledata_format="binary2")
+    _save_targets(new_path, wds_df, is_displaced)
+    print(f"  rows replaced: {n_old} -> {len(sub)}. Cache saved: {new_path} "
+          f"(the earlier file is kept).")
     return table
 
 
@@ -2476,28 +2575,6 @@ def build_bayesian_model_theta_only(raw_valid, disp_valid):
         "Hsub_smooth": Hsub_smooth,
     }
 
-def get_b_key(b_abs):
-    """Return the WDS |b| stratum containing b_abs."""
-    if not np.isfinite(b_abs):
-        return None
-
-    for b_min, b_max in b_bins:
-        if b_min <= b_abs < b_max:
-            return (b_min, b_max)
-    return None
-
-
-def get_wds_mag_key(wds_mag):
-    """Return the WDS reference-magnitude stratum containing wds_mag."""
-    if not np.isfinite(wds_mag) or wds_mag == 1234.0:
-        return None
-
-    for mag_min, mag_max in wds_mag_strata:
-        if mag_min <= wds_mag < mag_max:
-            return (mag_min, mag_max)
-    return None
-
-
 def build_b_only_astrometric_models(models_theta):
     """
     Build one theta-only model per WDS |b| stratum for missing m_WDS.
@@ -2704,24 +2781,6 @@ def build_empirical_bayesian_models(raw_table, disp_table):
 # -----------------------------------------------------------------------------
 # Candidate scoring
 # -----------------------------------------------------------------------------
-def get_hist_bin(value, bins):
-    """Return a valid histogram-bin index or None when outside the support."""
-    if not np.isfinite(value):
-        return None
-
-    idx = np.digitize(value, bins) - 1
-
-    # np.histogram includes the exact rightmost edge in the final bin whereas
-    # np.digitize normally places it one index beyond; mirror histogram behavior.
-    if idx == len(bins) - 1 and np.isclose(value, bins[-1]):
-        idx = len(bins) - 2
-
-    if idx < 0 or idx >= len(bins) - 1:
-        return None
-
-    return int(idx)
-
-
 def score_candidates(raw_table, model_bundle):
     """
     Evaluate every RAW candidate with a Medan-style pairwise posterior.
@@ -3133,7 +3192,7 @@ def optimize_global_assignments(scored_df, wds_df):
         "mag_secondary", "spectral_type", "pmra_primary", "pmdec_primary",
         "pmra_secondary", "pmdec_secondary", "notes", "ra_hh", "ra_mm",
         "ra_ss", "ra", "dec_sign", "dec_deg", "dec_mm", "dec_ss", "dec",
-        "component_type", "upload_id", "ra_j2016", "dec_j2016", "wds_mag",
+        "component_type", "upload_id", "ra_wds_propagated", "dec_wds_propagated", "wds_mag",
         "wds_mag_nonV", "gal_b"
     ]
 
@@ -3481,13 +3540,13 @@ def _check_candidate_pair_uniqueness(scored_candidates):
 
 def build_argument_parser():
     parser = argparse.ArgumentParser(
-        description="Empirical-Bayesian WDS component crossmatch to Gaia DR3."
+        description="Empirical-Bayesian WDS component crossmatch to Gaia DR3 or DR4."
     )
     parser.add_argument(
         "--backend",
         choices=("ari", "esa"),
         default=DEFAULT_GAIA_BACKEND,
-        help="Gaia TAP backend (default: ari).",
+        help=f"Gaia TAP backend (default: {DEFAULT_GAIA_BACKEND}).",
     )
     parser.add_argument(
         "--components",
@@ -3567,6 +3626,10 @@ def main(argv=None):
     raw_model_results = attach_non_v_flag(raw_model_results, wds_df)
     disp_results = attach_non_v_flag(disp_results, wds_df)
     raw_results = attach_non_v_flag(raw_results, wds_df)
+
+    raw_model_results = refresh_wds_labels(raw_model_results, wds_df)
+    disp_results = refresh_wds_labels(disp_results, wds_df)
+    raw_results = refresh_wds_labels(raw_results, wds_df)
 
     raw_model_results = apply_g_star(raw_model_results)
     disp_results = apply_g_star(disp_results)

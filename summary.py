@@ -37,7 +37,7 @@ completeness_flag:
                resolve the pair); pair-level Gaia diagnostics are left blank;
   PARTIAL      one endpoint with a source;
   NONE         neither.
-completeness_flag_assigned keeps the previous definition, based on globally
+completeness_flag_assigned is the same flag computed with the globally
 assigned sources only, and assigned_gaia_id_1/2 the assigned identifiers.
 
 Geometric consistency (geom_flag, FULL pairs only)
@@ -174,6 +174,7 @@ Inputs:
 """
 
 import math
+import re
 import argparse
 from pathlib import Path
 import warnings
@@ -257,7 +258,6 @@ NSS_INNER_MASK = 0b0111             # non_single_star bits 0-2: unresolved compa
 SINGLE_STAR_ORIGINS = ('', 'all_source_astrometry')
 NSS_ASTRO_ORIGINS = ('nss_two_body_orbit', 'nss_multiple_orbits', 'nss_acceleration_astro', 'nss_vim_fl')
 NSS_PM_ORIGINS = ('nss_two_body_orbit', 'nss_multiple_orbits')   # barycentric proper motion
-SINGLE_STAR_RV_ORIGINS = ('', 'all_source_rvs')
 # radial_velocity_origin values that give a systemic velocity (orbital
 # solutions, pulsation-corrected mean of Cepheids and RR Lyrae). Trend
 # solutions (nss_non_linear_spectro) are not systemic.
@@ -355,7 +355,12 @@ def extract_component_letters(components_str):
     if ',' in components_str:
         parts = components_str.split(',')
         if len(parts) >= 2:
-            return (parts[0].strip(), parts[1].strip())
+            first, second = parts[0].strip(), parts[1].strip()
+            # Shorthand such as 'Ab1,2' stands for ('Ab1', 'Ab2').
+            m = re.match(r'^(.*?[A-Za-z])\d+$', first)
+            if m and second.isdigit():
+                second = m.group(1) + second
+            return (first, second)
     
     if '-' in components_str:
         parts = components_str.split('-')
@@ -544,10 +549,15 @@ def _adopted(comp_data, has_gs):
     for k in _ADOPTED_ASTRO_KEYS:
         out[k] = _gaia_float(comp_data, pre + k)
     # DR4 known issue: 21,584 gaia_source_environment solutions have exactly
-    # zero parallax or proper motion where a real value was expected.
+    # zero parallax or proper motion where a real value was expected. The
+    # parallax is cleared with its error and bias, and the proper motion as a
+    # whole (both components and their errors).
     if origin == 'gaia_source_environment':
-        for k in ('parallax', 'pmra', 'pmdec'):
-            if out[k] == 0.0:
+        if out['parallax'] == 0.0:
+            for k in ('parallax', 'parallax_error', 'tentative_parallax_bias'):
+                out[k] = None
+        if out['pmra'] == 0.0 or out['pmdec'] == 0.0:
+            for k in ('pmra', 'pmra_error', 'pmdec', 'pmdec_error'):
                 out[k] = None
     out['astrometry_origin'] = origin
     if has_gs:
@@ -720,11 +730,11 @@ def _wds_pm_used(comp_data):
     Reconstruct the WDS proper-motion vector used by the crossmatch.
 
     For secondary-component rows (component_type == '**s'), use the secondary
-    WDS proper motion when either secondary PM component is non-zero; otherwise
-    inherit the primary PM. For all other rows use the primary PM. WDS rows with
-    a 'P' note are converted from centiarcsec/yr to mas/yr by multiplying by 10,
-    matching the crossmatch. A final (0, 0) vector is treated as
-    unavailable for the WDS--Gaia PM-difference diagnostic.
+    WDS proper motion when the WDS gives one (a printed +000+000 included);
+    otherwise inherit the primary PM. For all other rows use the primary PM.
+    WDS rows with a 'P' note are converted from centiarcsec/yr to mas/yr by
+    multiplying by 10, matching the crossmatch. A PM that the WDS does not give
+    (blank fields, empty in the crossmatch output) is unavailable.
     """
     if not comp_data:
         return None, None
@@ -734,28 +744,22 @@ def _wds_pm_used(comp_data):
     pmra_secondary = _to_float(comp_data, 'pmra_secondary')
     pmdec_secondary = _to_float(comp_data, 'pmdec_secondary')
 
-    # The crossmatch parser stores absent PM values as zero.
-    pmra_primary = 0.0 if pmra_primary is None else pmra_primary
-    pmdec_primary = 0.0 if pmdec_primary is None else pmdec_primary
-    pmra_secondary = 0.0 if pmra_secondary is None else pmra_secondary
-    pmdec_secondary = 0.0 if pmdec_secondary is None else pmdec_secondary
-
     component_type = _norm_str(_get_val(comp_data, 'component_type'))
-    has_secondary_pm = (pmra_secondary != 0.0) or (pmdec_secondary != 0.0)
-    use_secondary_pm = (component_type == '**s') and has_secondary_pm
-
-    if use_secondary_pm:
+    has_secondary_pm = (pmra_secondary is not None) or (pmdec_secondary is not None)
+    if component_type == '**s' and has_secondary_pm:
         pmra, pmdec = pmra_secondary, pmdec_secondary
     else:
         pmra, pmdec = pmra_primary, pmdec_primary
+
+    if pmra is None and pmdec is None:
+        return None, None
+    pmra = 0.0 if pmra is None else pmra
+    pmdec = 0.0 if pmdec is None else pmdec
 
     notes = _norm_str(_get_val(comp_data, 'notes'))
     if 'P' in notes:
         pmra *= 10.0
         pmdec *= 10.0
-
-    if pmra == 0.0 and pmdec == 0.0:
-        return None, None
 
     return float(pmra), float(pmdec)
 
@@ -1046,7 +1050,8 @@ def _agis_ok(df, k):
 
 
 def dr4_agis_ok(df):
-    """Both components with AGIS astrometry of the DR4 cycle (all true for DR3)."""
+    """Both components with AGIS astrometry of the DR4 cycle (all true for DR3).
+    Used by everything.py."""
     return _agis_ok(df, "1") & _agis_ok(df, "2")
 
 
@@ -1440,7 +1445,7 @@ def generate_summary_with_gaia(summary_path, crossmatch_path, output_path, elbad
             completeness_flag = 'NONE'
         pair_resolved = completeness_flag == 'FULL'
 
-        # Previous definition, based on globally assigned sources only.
+        # Same flag with the globally assigned sources only.
         assigned_gaia_id_1 = gaia_id_1 if source_origin_1 == 'assigned' else ''
         assigned_gaia_id_2 = gaia_id_2 if source_origin_2 == 'assigned' else ''
         if assigned_gaia_id_1 and assigned_gaia_id_2:
@@ -1853,7 +1858,7 @@ def generate_summary_with_gaia(summary_path, crossmatch_path, output_path, elbad
             result['dr3_match_2'] = (_norm_str(_gaia_val(c2, 'dr3_match')) or '') if has_match_2 else ''
         results.append(result)
     
-    print(f"\nSummary:")
+    print("\nSummary:")
     print(f"  - Pairs processed from summary: {pairs_processed}")
     def count(key, value):
         return sum(1 for r in results if r[key] == value)
