@@ -198,7 +198,7 @@ warnings.filterwarnings('ignore', category=UserWarning, module='openpyxl')
 # crossmatch.py. It sets the reference epoch (Julian years). With DR4, pairs are
 # matched to El-Badry et al. (2021) through the DR3 source_id values added by
 # crossmatch.py (columns *_dr3_source_id, from dr3_neighbourhood).
-GAIA_RELEASE = 'dr3'   # 'dr3' or 'dr4'
+GAIA_RELEASE = 'dr4'   # 'dr3' or 'dr4'
 
 # Enable testing mode
 test = False
