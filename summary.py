@@ -106,7 +106,7 @@ Gaia DR4 specifics
 Final classification of FULL pairs
 ----------------------------------
 pair_class is 'physical', 'optical' or 'undetermined' (empty if the pair is
-not FULL). Physical: in El-Badry et al. (2021) with R_chance_align < 0.01, in
+not FULL). Physical: in El-Badry et al. (2021) with R_chance_align <= 0.01, in
 the physical pairs of Lindegren et al. (2026, Table 8; DR4 only) with
 R_lindegren_2026 <= 0.01, or a Gaia DR4 resolved pair of the two matched
 sources whose solution detects the curvature of the relative orbit
@@ -198,7 +198,7 @@ warnings.filterwarnings('ignore', category=UserWarning, module='openpyxl')
 # crossmatch.py. It sets the reference epoch (Julian years). With DR4, pairs are
 # matched to El-Badry et al. (2021) through the DR3 source_id values added by
 # crossmatch.py (columns *_dr3_source_id, from dr3_neighbourhood).
-GAIA_RELEASE = 'dr4'   # 'dr3' or 'dr4'
+GAIA_RELEASE = 'dr3'   # 'dr3' or 'dr4'
 
 # Enable testing mode
 test = False
@@ -1232,7 +1232,7 @@ def conflict_causes(df, elbadry=None, rv_difference=None):
       possible_systematic   close pair or small absolute parallax difference, where
                             systematic errors can exceed the formal uncertainties
       possible_chance       none of the above: El-Badry et al. (2021) may contain a
-                            chance alignment (R < 0.01 is not zero)
+                            chance alignment (R <= 0.01 is not zero)
     """
     if elbadry is None:
         elbadry = pd.Series(True, index=df.index)
@@ -1284,7 +1284,7 @@ def classify_pairs(df, adopted=True, use_rv=True, use_flame=True, plx_error=True
         single_ok = c["single"] & (c["ruwe"] < OPTICAL_RUWE_MAX) & _agis_ok(df, k)
         return (single_ok | c["nss_astro"]) & (c["plx"] / c["eplx"] > OPTICAL_POE_MIN)
 
-    elbadry = _truthy(df["in_elbadry_2021"]) & (_num(df, "R_chance_align") < PHYSICAL_R_MAX)
+    elbadry = _truthy(df["in_elbadry_2021"]) & (_num(df, "R_chance_align") <= PHYSICAL_R_MAX)
     lind = pd.Series(False, index=df.index)
     if lindegren and "in_lindegren_2026" in df:
         lind = _truthy(df["in_lindegren_2026"]) & (_num(df, "R_lindegren_2026") <= PHYSICAL_R_MAX)
