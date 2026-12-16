@@ -11,7 +11,8 @@ The output retains every WDS Summary field parsed by this script and adds:
 - Bayesian association and global-assignment diagnostics,
 - pair-level parallax/proper-motion/radial-velocity consistency diagnostics,
 - projected separation and a simple WD/MS classification,
-- El-Badry et al. (2021) chance-alignment cross-reference when available, and
+- El-Badry et al. (2021) and, for DR4, Lindegren et al. (2026) chance-alignment
+  cross-references when available, and
 - per-component WDS--Gaia proper-motion differences, and
 - absolute WDS/Gaia magnitude contrasts and WDS endpoint changes/rates.
 
@@ -105,11 +106,13 @@ Gaia DR4 specifics
 Final classification of FULL pairs
 ----------------------------------
 pair_class is 'physical', 'optical' or 'undetermined' (empty if the pair is
-not FULL). Physical: in El-Badry et al. (2021) with R_chance_align < 0.01, or
-a Gaia DR4 resolved pair of the two matched sources whose solution detects
-the curvature of the relative orbit (ResolvedPairAcceleration or
-ResolvedPairJerk: acceleration vectors pointing at each other, Dsilva et al.
-2026); physical_source says which ('elbadry', 'gaia_curvature' or 'both').
+not FULL). Physical: in El-Badry et al. (2021) with R_chance_align < 0.01, in
+the physical pairs of Lindegren et al. (2026, Table 8; DR4 only) with
+R_lindegren_2026 <= 0.01, or a Gaia DR4 resolved pair of the two matched
+sources whose solution detects the curvature of the relative orbit
+(ResolvedPairAcceleration or ResolvedPairJerk: acceleration vectors pointing
+at each other, Dsilva et al. 2026); physical_source lists which, joined by
+'+' ('elbadry', 'lindegren', 'gaia_curvature', e.g. 'elbadry+lindegren').
 Other Gaia resolved pairs (fixed, linear) only show that the parallaxes are
 not significantly different, and the re-categorised DiverseAcceleration and
 DiverseJerk do not attribute the curvature to the pair; they stay in
@@ -171,6 +174,7 @@ Inputs:
 - WDS Summary file (wdsweb_summ2.txt)
 - Bayesian component-level crossmatch output (components_crossmatch_bayesian.csv)
 - El-Badry et al. (2021) catalog FITS file (all_columns_catalog.fits) [optional]
+- Lindegren et al. (2026) Table 8 (bin.dat, Gaia DR4 source_id) [optional, DR4 only]
 """
 
 import math
@@ -207,6 +211,9 @@ if test:
     output_file = './example_outputs/' + GAIA_RELEASE.upper() + '/wds_summary_with_gaia.csv'
 # Configuration Paths
 elbadry_file = './data/all_columns_catalog.fits'
+# Lindegren et al. (2026), Table 8: physical pairs of Gaia DR4 (R <= 0.01 by
+# construction), matched by DR4 source_id. Used for DR4 only.
+lindegren_file = './data/bin.dat'
 
 GAIA_REF_EPOCHS = {'dr3': 2016.0, 'dr4': 2017.5}
 GAIA_REF_EPOCH = GAIA_REF_EPOCHS[GAIA_RELEASE]
@@ -469,15 +476,32 @@ def load_elbadry_pairs(fits_path):
         return {}
 
 
-def get_elbadry_info(gaia_id1, gaia_id2, elbadry_pairs):
-    """ Fetch chance alignment probability if pair exists in EB21. """
-    if not elbadry_pairs or not gaia_id1 or not gaia_id2:
+def load_lindegren_pairs(path):
+    """Lindegren et al. (2026), Table 8 (bin.dat, fixed width; see its ReadMe):
+    source_id1 in bytes 1-19, source_id2 in 21-39 and R in 293-303. Returns a
+    dictionary {(min id, max id): R}."""
+    if not path or not Path(path).exists():
+        return {}
+    pairs = {}
+    with open(path, 'r') as f:
+        for line in f:
+            if len(line) < 303:
+                continue
+            id1, id2 = int(line[0:19]), int(line[20:39])
+            pairs[(min(id1, id2), max(id1, id2))] = float(line[292:303])
+    return pairs
+
+
+def lookup_pair(gaia_id1, gaia_id2, pairs):
+    """(True, R) if the unordered pair of identifiers is in a pair catalog
+    (El-Badry et al. 2021 or Lindegren et al. 2026), else (False, '')."""
+    if not pairs or not gaia_id1 or not gaia_id2:
         return False, ''
     try:
         id1, id2 = int(gaia_id1), int(gaia_id2)
         key = (min(id1, id2), max(id1, id2))
-        if key in elbadry_pairs:
-            return True, elbadry_pairs[key]
+        if key in pairs:
+            return True, pairs[key]
         return False, ''
     except (ValueError, TypeError):
         return False, ''
@@ -1239,7 +1263,7 @@ CLASSIFICATION_COLUMNS = ('pair_class', 'physical_source', 'optical_test', 'phys
 
 
 def classify_pairs(df, adopted=True, use_rv=True, use_flame=True, plx_error=True, gaia_physical=True,
-                   vel_nsigma=None, depth=True):
+                   vel_nsigma=None, depth=True, lindegren=True):
     """Final classification of every row of the pair table (see the module
     docstring). Returns a DataFrame with the index of df and the published
     CLASSIFICATION_COLUMNS, plus the booleans physical, quality_ok,
@@ -1247,7 +1271,8 @@ def classify_pairs(df, adopted=True, use_rv=True, use_flame=True, plx_error=True
     empty pair_class and False flags. adopted, use_rv and use_flame switch off
     the gaia_source astrometry, the radial velocities and the FLAME masses, and
     plx_error the propagation of the parallax uncertainty in the velocity test,
-    and gaia_physical the Gaia resolved pairs with curvature as physical,
+    gaia_physical the Gaia resolved pairs with curvature as physical, and
+    lindegren the pairs of Lindegren et al. (2026) as physical,
     to measure the effect of each (paper script); the published table uses all.
     vel_nsigma replaces OPTICAL_VEL_NSIGMA and depth=False drops the
     depth allowance of the parallax test (paper script only).
@@ -1260,11 +1285,14 @@ def classify_pairs(df, adopted=True, use_rv=True, use_flame=True, plx_error=True
         return (single_ok | c["nss_astro"]) & (c["plx"] / c["eplx"] > OPTICAL_POE_MIN)
 
     elbadry = _truthy(df["in_elbadry_2021"]) & (_num(df, "R_chance_align") < PHYSICAL_R_MAX)
+    lind = pd.Series(False, index=df.index)
+    if lindegren and "in_lindegren_2026" in df:
+        lind = _truthy(df["in_lindegren_2026"]) & (_num(df, "R_lindegren_2026") <= PHYSICAL_R_MAX)
     gaia_curv = pd.Series(False, index=df.index)
     if gaia_physical and "gaia_pair_class" in df:
         gaia_curv = ((_str(df, "gaia_pair_class") == "physical")
                      & _str(df, "gaia_pair_solution").isin(GAIA_CURVATURE_SOLUTIONS))
-    physical = elbadry | gaia_curv
+    physical = elbadry | lind | gaia_curv
     quality_ok = quality(c1, "1") & quality(c2, "2")
 
     def sigma_plx(c, k):
@@ -1320,11 +1348,17 @@ def classify_pairs(df, adopted=True, use_rv=True, use_flame=True, plx_error=True
     out = pd.DataFrame(index=df.index)
     out["pair_class"] = np.where(full, cls, "")
     out["optical_test"] = np.select([opt_plx & opt_vel, opt_plx, opt_vel], ["both", "parallax", "velocity"], "")
-    eb, gc = elbadry.to_numpy(bool) & full, gaia_curv.to_numpy(bool) & full
-    out["physical_source"] = np.select([eb & gc, eb, gc], ["both", "elbadry", "gaia_curvature"], "")
+    eb, lg, gc = (elbadry.to_numpy(bool) & full, lind.to_numpy(bool) & full,
+                  gaia_curv.to_numpy(bool) & full)
+    src = np.full(len(df), "", dtype=object)
+    for mask, name in ((eb, "elbadry"), (lg, "lindegren"), (gc, "gaia_curvature")):
+        src = np.where(mask, np.where(src == "", name, src + "+" + name), src)
+    out["physical_source"] = src
     out["physical_conflict"] = np.where(full, np.where(conflict, "True", "False"), "")
     rv_diff = opt_vel & ~opt_plx & (rv_mode.to_numpy() == "both")
-    out["physical_conflict_cause"] = np.where(conflict, conflict_causes(df, eb, rv_diff), "")
+    # The change of identifier between DR3 and DR4 matters only when El-Badry
+    # et al. (2021), which uses DR3 identifiers, is the only basis.
+    out["physical_conflict_cause"] = np.where(conflict, conflict_causes(df, eb & ~lg & ~gc, rv_diff), "")
     out["sigma_delta_parallax_inflated"] = sig.where(full)
     out["parallax_depth_max_mas"] = dplx_depth.where(full & quality_ok.to_numpy(bool))
     vf = full & vel_ok.to_numpy(bool)
@@ -1340,7 +1374,8 @@ def classify_pairs(df, adopted=True, use_rv=True, use_flame=True, plx_error=True
     return out
 
 
-def generate_summary_with_gaia(summary_path, crossmatch_path, output_path, elbadry_path=None):
+def generate_summary_with_gaia(summary_path, crossmatch_path, output_path, elbadry_path=None,
+                               lindegren_path=None):
     """ Core routine to merge WDS pairs with their Gaia properties. """
     print(f"Reading crossmatch from: {crossmatch_path}")
     # Keep all input columns as strings. Gaia source_id values are 64-bit integers and
@@ -1387,6 +1422,13 @@ def generate_summary_with_gaia(summary_path, crossmatch_path, output_path, elbad
         print(f"Loading El-Badry 2021 catalog from: {elbadry_path}")
         elbadry_pairs = load_elbadry_pairs(elbadry_path)
         print(f"  - {len(elbadry_pairs)} pairs loaded.")
+    lindegren_pairs = {}
+    if GAIA_RELEASE == 'dr4' and lindegren_path and Path(lindegren_path).exists():
+        print(f"Loading Lindegren et al. 2026 pairs from: {lindegren_path}")
+        lindegren_pairs = load_lindegren_pairs(lindegren_path)
+        print(f"  - {len(lindegren_pairs)} pairs loaded.")
+    elif GAIA_RELEASE == 'dr4':
+        print(f"  - Warning: {lindegren_path} not found; Lindegren et al. 2026 pairs not used.")
     
     print(f"Reading summary from: {summary_path}")
     results = []
@@ -1640,9 +1682,12 @@ def generate_summary_with_gaia(summary_path, crossmatch_path, output_path, elbad
         dr3_id_1 = _norm_str(_gaia_val(c1, 'dr3_source_id')) if has_dr3_map else gaia_id_1
         dr3_id_2 = _norm_str(_gaia_val(c2, 'dr3_source_id')) if has_dr3_map else gaia_id_2
         if pair_resolved:
-            in_elbadry, r_chance_align = get_elbadry_info(dr3_id_1, dr3_id_2, elbadry_pairs)
+            in_elbadry, r_chance_align = lookup_pair(dr3_id_1, dr3_id_2, elbadry_pairs)
+            # Lindegren et al. (2026): DR4 identifiers of the matched sources.
+            in_lindegren, r_lindegren = lookup_pair(gaia_id_1, gaia_id_2, lindegren_pairs)
         else:
             in_elbadry, r_chance_align = False, ''
+            in_lindegren, r_lindegren = False, ''
 
         # Start from the complete parsed WDS Summary row, then append derived and
         # Gaia quantities. This guarantees that every WDS Summary-file column
@@ -1694,6 +1739,8 @@ def generate_summary_with_gaia(summary_path, crossmatch_path, output_path, elbad
             'binary_type': binary_type,
             'in_elbadry_2021': in_elbadry,
             'R_chance_align': r_chance_align,
+            'in_lindegren_2026': in_lindegren,
+            'R_lindegren_2026': r_lindegren,
             
             'comp1_letter': comp1,
             'comp2_letter': comp2,
@@ -1888,7 +1935,7 @@ def generate_summary_with_gaia(summary_path, crossmatch_path, output_path, elbad
         'assignment_status_1', 'assignment_status_2',
         'gaia_id_1', 'gaia_id_2', 'best_gaia_id_1', 'best_gaia_id_2', 'dr3_id_1', 'dr3_id_2', 'dr3_match_1', 'dr3_match_2',
         'best_bayes_model_1', 'best_bayes_model_2', 'bayes_model_1', 'bayes_model_2',
-        'wds_ra_1', 'wds_dec_1', 'wds_ra_2', 'wds_dec_2', 'in_elbadry_2021',
+        'wds_ra_1', 'wds_dec_1', 'wds_ra_2', 'wds_dec_2', 'in_elbadry_2021', 'in_lindegren_2026',
         'completeness_flag_assigned', 'source_origin_1', 'source_origin_2',
         'assigned_gaia_id_1', 'assigned_gaia_id_2', 'id_uncertain', 'wds_mag_nonV',
         'geom_flag', 'geom_common_pm_assumed', 'unreliable_astrometry_1', 'unreliable_astrometry_2',
@@ -1925,9 +1972,9 @@ def generate_summary_with_gaia(summary_path, crossmatch_path, output_path, elbad
     print("  pair_class (FULL pairs):")
     for c in ('physical', 'optical', 'undetermined'):
         print(f"  - {c:12s} {int((cls['pair_class'] == c).sum())}")
-    print(f"  physical by El-Badry / Gaia curvature / both: "
-          f"{int((cls['physical_source'] == 'elbadry').sum())} / "
-          f"{int((cls['physical_source'] == 'gaia_curvature').sum())} / {int((cls['physical_source'] == 'both').sum())}")
+    print("  physical_source:")
+    for name, n in cls.loc[cls['physical_source'] != '', 'physical_source'].value_counts().items():
+        print(f"  - {name:<32} {n}")
     print(f"  physical pairs rejected by the optical test (undetermined): "
           f"{int((cls['physical_conflict'] == 'True').sum())}")
     print(f"  velocity test with radial velocities (both / one): {int((cls['velocity_test_rv'] == 'both').sum())} / "
@@ -1969,7 +2016,9 @@ if __name__ == '__main__':
     parser.add_argument('--output', default=output_file, help='Path to output CSV.')
     parser.add_argument('--elbadry', default=elbadry_file, help='Path to El-Badry FITS file.')
     parser.add_argument('--skip-elbadry', action='store_true', help='Skip El-Badry chance alignment catalog.')
+    parser.add_argument('--lindegren', default=lindegren_file,
+                        help='Path to Lindegren et al. (2026) Table 8 (bin.dat); DR4 only.')
     args = parser.parse_args()
 
     elbadry_path = None if args.skip_elbadry else args.elbadry
-    generate_summary_with_gaia(args.summary, args.crossmatch, args.output, elbadry_path)
+    generate_summary_with_gaia(args.summary, args.crossmatch, args.output, elbadry_path, args.lindegren)
