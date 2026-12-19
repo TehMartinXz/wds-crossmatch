@@ -232,7 +232,7 @@ ESA_RELOGIN_MIN_INTERVAL_S = 60
 # (ra_wds_propagated, dec_wds_propagated) are at the epoch of the selected
 # release (gaia_epoch).
 # -----------------------------------------------------------------------------
-GAIA_RELEASE = "dr3"     # "dr3" or "dr4"
+GAIA_RELEASE = "dr4"     # "dr3" or "dr4"
 
 # Enable testing mode
 test = False
@@ -382,7 +382,7 @@ MODEL_RADIUS_ARCSEC = 15.0
 ASSIGNMENT_RADIUS_ARCSEC = 5.0
 # The posteriors are read from a grid, so two candidates of the same record can
 # have exactly the same log-odds (same cell, or both at the clip). The
-# Hungarian solver then picks by index order. A cost of ASSIGNMENT_TIE_EPS per
+# assignment solver then picks by index order. A cost of ASSIGNMENT_TIE_EPS per
 # arcsec of distance breaks those ties in favour of the closer candidate; it is
 # far below any real log-odds difference. Margins below 1e-6 are therefore
 # ties broken by distance.
@@ -633,7 +633,8 @@ def apply_g_star(table):
     About 43 million DR4 sources have no calibrated G (phot_g_mean_mag is
     null) and only raw_g_mean_mag. Following the Gaia DR4 recommendation, G*
     is phot_g_mean_mag unless it is null or unreliable_g is true, in which
-    case raw_g_mean_mag is used. phot_g_mean_mag is overwritten with G*, so the
+    case raw_g_mean_mag is used; an unreliable G without raw_g_mean_mag leaves
+    G* null. phot_g_mean_mag is overwritten with G*, so the
     rest of the script is unchanged; the calibrated value is kept in
     phot_g_mean_mag_calibrated and the substitution is flagged in g_from_raw.
     Applied after retrieval (and after reading the cache). No effect on DR3.
@@ -655,10 +656,12 @@ def apply_g_star(table):
         unreliable = np.zeros(len(table), dtype=bool)
 
     use_raw = (~np.isfinite(g_cal) | unreliable) & np.isfinite(g_raw)
+    no_g = unreliable & ~np.isfinite(g_raw)
     table["phot_g_mean_mag_calibrated"] = g_cal
-    table["phot_g_mean_mag"] = np.where(use_raw, g_raw, g_cal)
+    table["phot_g_mean_mag"] = np.where(use_raw, g_raw, np.where(no_g, np.nan, g_cal))
     table["g_from_raw"] = use_raw
-    print(f"G*: raw_g_mean_mag used for {int(use_raw.sum())} of {len(table)} rows.")
+    print(f"G*: raw_g_mean_mag used for {int(use_raw.sum())} of {len(table)} rows; "
+          f"{int(no_g.sum())} rows with unreliable G and no raw G left without G*.")
     return table
 
 
@@ -692,16 +695,18 @@ def propagate_coordinates(wds_df):
 
     dt_years = gaia_epoch - wds_epoch
 
-    # 1. PM inheritance logic: a secondary uses its own PM when the WDS gives
-    # one (including a printed +000+000); otherwise it inherits the primary PM.
-    # A PM that is not given at all is taken as zero for the propagation.
+    # 1. PM inheritance logic: each component uses its own PM when the WDS
+    # gives one (including a printed +000+000); otherwise it uses the PM of the
+    # other component. A PM that neither component has is taken as zero for the
+    # propagation.
     is_sec = (wds_df["component_type"] == "**s").to_numpy()
     pri_ra = wds_df["pmra_primary"].to_numpy(float)
     pri_de = wds_df["pmdec_primary"].to_numpy(float)
     sec_ra = wds_df["pmra_secondary"].to_numpy(float)
     sec_de = wds_df["pmdec_secondary"].to_numpy(float)
+    has_pri_pm = np.isfinite(pri_ra) | np.isfinite(pri_de)
     has_sec_pm = np.isfinite(sec_ra) | np.isfinite(sec_de)
-    use_sec_pm = is_sec & has_sec_pm
+    use_sec_pm = np.where(is_sec, has_sec_pm, ~has_pri_pm & has_sec_pm)
 
     pm_ra_cosdec = np.nan_to_num(np.where(use_sec_pm, sec_ra, pri_ra))
     pm_dec = np.nan_to_num(np.where(use_sec_pm, sec_de, pri_de))
@@ -1486,13 +1491,62 @@ def _parallel_upload(label, uploads, backend, adql):
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
 
 
+def _lookup_paths(base, version):
+    stem = base if version == 0 else f"{base}_upd{version}"
+    return stem + ".pkl", stem + ".ids.npy"
+
+
 def _upload_lookup(ids, backend, label, adql):
     """Run an ADQL query joined to TAP_UPLOAD.my_table (source_id) in batches
     of at most DR3_MAP_BATCH_SIZE identifiers (see _batch_bounds), MAX_TAP_THREADS
-    batches at a time."""
-    ids = np.asarray(ids, dtype=np.int64)
-    uploads = [Table({"source_id": ids[i:j]}) for i, j in _batch_bounds(len(ids), DR3_MAP_BATCH_SIZE)]
-    return _parallel_upload(label, uploads, backend, adql)
+    batches at a time, with an on-disk cache by source_id.
+
+    The query must select the uploaded identifier as u.source_id or
+    u.source_id AS sid. A Gaia release is a frozen catalog, so the rows of a
+    source_id are always the same: the cache keeps the rows and the list of
+    identifiers already queried (with or without rows), and only the
+    identifiers not yet queried are sent. The cache key combines the ADQL text,
+    the release and the backend. When new identifiers are queried, the result
+    is written to a new file (_upd1, _upd2, ...) with its identifier list;
+    nothing is overwritten or deleted. The rows of the requested identifiers
+    are returned."""
+    ids = np.unique(np.asarray(ids, dtype=np.int64))
+    key = hashlib.sha1(f"{GAIA_RELEASE}|{backend}|{' '.join(adql.split())}".encode()).hexdigest()[:12]
+    slug = re.sub(r"\W+", "_", label).strip("_")
+    base = os.path.join(CACHE_DIR, f"lookup_{slug}_{GAIA_RELEASE}_{backend}_{key}{CACHE_NAME_TAG}")
+
+    version = -1
+    while os.path.exists(_lookup_paths(base, version + 1)[0]):
+        version += 1
+    if version >= 0:
+        rows_path, ids_path = _lookup_paths(base, version)
+        cached = pd.read_pickle(rows_path)
+        cached_ids = np.load(ids_path)
+    else:
+        cached, cached_ids = pd.DataFrame(), np.array([], dtype=np.int64)
+
+    missing = np.setdiff1d(ids, cached_ids)
+    if len(missing):
+        if version >= 0:
+            print(f"  [{label}] cache: {len(ids) - len(missing)} of {len(ids)} identifiers; "
+                  f"querying {len(missing)}")
+        uploads = [Table({"source_id": missing[i:j]})
+                   for i, j in _batch_bounds(len(missing), DR3_MAP_BATCH_SIZE)]
+        new = _parallel_upload(label, uploads, backend, adql)
+        parts = [d for d in (cached, new) if len(d)]
+        cached = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+        cached_ids = np.union1d(cached_ids, missing)
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        rows_path, ids_path = _lookup_paths(base, version + 1)
+        np.save(ids_path, cached_ids)        # written first: a file set counts only once its .pkl exists
+        cached.to_pickle(rows_path)
+    else:
+        print(f"  [{label}] cache: all {len(ids)} identifiers")
+
+    if not len(cached):
+        return cached
+    id_col = "sid" if "sid" in cached.columns else "source_id"
+    return cached[cached[id_col].astype("int64").isin(ids)].reset_index(drop=True)
 
 
 def attach_adopted_values(final_df, backend):
@@ -1828,6 +1882,9 @@ def query_gaia_cached(wds_df, backend, components_file,
     # VOTable is the same format the TAP service returns, so cached reads
     # reproduce the column types of a live query exactly.
     table = Table.read(path, format="votable")
+    # row_id must be unique within a table (it numbers the candidate rows).
+    if "row_id" in table.colnames:
+        table["row_id"] = np.arange(len(table))
 
     ids = wds_df["upload_id"].to_numpy(np.int64)
     ra, dec = _query_targets(wds_df, is_displaced)
@@ -1875,6 +1932,8 @@ def query_gaia_cached(wds_df, backend, components_file,
     keep = ~np.isin(np.asarray(table["upload_id"], dtype=np.int64), ids[moved])
     n_old = int((~keep).sum())
     table = vstack([table[keep], sub], metadata_conflicts="silent") if len(sub) else table[keep]
+    if "row_id" in table.colnames:
+        table["row_id"] = np.arange(len(table))
     new_path = f"{base}_upd{_version(path) + 1}.vot"
     table.write(new_path, format="votable", tabledata_format="binary2")
     _save_targets(new_path, wds_df, is_displaced)
@@ -3053,7 +3112,7 @@ def optimize_global_assignments(scored_df, wds_df):
     Candidate edges are indexed once. Each connected component is solved
     independently with assignment margins, and final output uses vectorized joins.
     """
-    print("\nResolving global one-to-one assignments (Budavari & Basu)...")
+    print("\nResolving the global assignment (Budavari & Basu 2016)...")
     t0 = time.time()
 
     scored_df = scored_df.copy()
@@ -3107,7 +3166,10 @@ def optimize_global_assignments(scored_df, wds_df):
     ]
 
     if not valid_candidates.empty:
-        best_idx = valid_candidates.groupby("upload_id", sort=False)["posterior_prob"].idxmax()
+        # Exact posterior ties go to the closer candidate, as in the assignment solver.
+        best_idx = (valid_candidates
+                    .sort_values(["posterior_prob", "dist_arcsec"], ascending=[False, True], kind="mergesort")
+                    .groupby("upload_id", sort=False).head(1).index)
         best_summary = valid_candidates.loc[
             best_idx,
             ["upload_id", "source_id", "posterior_prob", "dist_arcsec", "quasi_color", "bayes_model"]
@@ -3179,7 +3241,7 @@ def optimize_global_assignments(scored_df, wds_df):
             edge_margin_by_w[w] = edge_gaps.get(row_id, np.nan)
 
     print(
-        f"Hungarian/component stage finished in {time.time() - t0:.1f} s; "
+        f"Assignment stage finished in {time.time() - t0:.1f} s; "
         f"assembling final catalog..."
     )
 
