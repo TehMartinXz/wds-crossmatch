@@ -753,9 +753,10 @@ def _wds_pm_used(comp_data):
     """
     Reconstruct the WDS proper-motion vector used by the crossmatch.
 
-    For secondary-component rows (component_type == '**s'), use the secondary
-    WDS proper motion when the WDS gives one (a printed +000+000 included);
-    otherwise inherit the primary PM. For all other rows use the primary PM.
+    Each component uses its own WDS proper motion when the WDS gives one (a
+    printed +000+000 included) and the PM of the other component otherwise:
+    secondary-component rows (component_type == '**s') take the secondary PM
+    first, all other rows the primary PM first.
     WDS rows with a 'P' note are converted from centiarcsec/yr to mas/yr by
     multiplying by 10, matching the crossmatch. A PM that the WDS does not give
     (blank fields, empty in the crossmatch output) is unavailable.
@@ -769,8 +770,13 @@ def _wds_pm_used(comp_data):
     pmdec_secondary = _to_float(comp_data, 'pmdec_secondary')
 
     component_type = _norm_str(_get_val(comp_data, 'component_type'))
+    has_primary_pm = (pmra_primary is not None) or (pmdec_primary is not None)
     has_secondary_pm = (pmra_secondary is not None) or (pmdec_secondary is not None)
-    if component_type == '**s' and has_secondary_pm:
+    if component_type == '**s':
+        use_secondary = has_secondary_pm
+    else:
+        use_secondary = (not has_primary_pm) and has_secondary_pm
+    if use_secondary:
         pmra, pmdec = pmra_secondary, pmdec_secondary
     else:
         pmra, pmdec = pmra_primary, pmdec_primary
@@ -1578,9 +1584,9 @@ def generate_summary_with_gaia(summary_path, crossmatch_path, output_path, elbad
         # El-Badry Criterion 2: Parallax consistency with RUWE error inflation
         # (single-star solutions only: the RUWE is that of the single-star fit).
         inflation_1, inflation_2 = 1.0, 1.0
-        if a1['astrometry_origin'] in NSS_ASTRO_ORIGINS:
+        if a1['astrometry_origin'] not in SINGLE_STAR_ORIGINS:
             ruwe1 = None
-        if a2['astrometry_origin'] in NSS_ASTRO_ORIGINS:
+        if a2['astrometry_origin'] not in SINGLE_STAR_ORIGINS:
             ruwe2 = None
         if plx1 is not None and plx1 > 0 and ruwe1 is not None and ruwe1 > 1.0:
             g1 = _gaia_float(c1, 'phot_g_mean_mag')
