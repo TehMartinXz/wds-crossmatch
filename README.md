@@ -1,6 +1,7 @@
 # wds-crossmatch
 
-**The main catalog files are already available! [Click here](https://drive.google.com/drive/u/0/folders/1MzVAYE3cDP7Cl3b5xQDhxEbyMk5DcDDE).**
+**The main catalog files are already available (Gaia DR3)! [Click here](https://drive.google.com/drive/u/0/folders/1MzVAYE3cDP7Cl3b5xQDhxEbyMk5DcDDE).**
+(If you need the updated files for DR4, you can request them via email)
 
 **[Click here](/Poster_Cross_match_SOCHIAS_2026_GitHub.pdf) to see the poster we presented at the [XXI SOCHIAS Annual Meeting](https://sites.google.com/view/xxisochiasmeeting).**
 
